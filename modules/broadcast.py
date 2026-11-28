@@ -1,18 +1,20 @@
 """Hidden owner-only high-speed broadcast (not in help/menu): reply to any message with /broadcast
-(or .broadcast) and it is forwarded (with original forwarding tag) concurrently to every active
-group and user. Dead targets (blocked / kicked) are bulk-marked inactive in MongoDB.
+(or .broadcast) to open an interactive Rich Panel selector:
+  • Groups Only
+  • Users Only
+  • Both (Groups + Users)
 
-Optional arguments:
-  /broadcast          -> forward to all active groups + users (groups first, then users)
-  /broadcast groups   -> forward to active groups only
-  /broadcast users    -> forward to active users only
-  /broadcast copy     -> optional copy mode (without forwarding tag)
+Forwards with the original forwarding tag by default (pass `/broadcast copy` to copy without tag),
+runs with a dedicated low-priority pacer so normal bot commands stay fast, and permanently deletes
+inactive/dead users & groups from the active MongoDB collections.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import time
+from collections import OrderedDict
 from contextlib import suppress
 
 from telegram import Update
@@ -28,12 +30,16 @@ from common import T, dual_command, esc, mention, say
 log = logging.getLogger("broadcast")
 
 BROADCAST_OWNER_IDS: set[int] = set(config.OWNERS) | set(config.DEVS) | {config.BOT_OWNER_ID}
-CONCURRENCY = 25             # parallel workers paced by MaxTierRateLimiter (~28 req/s Telegram max)
+CONCURRENCY = 16             # parallel workers (high speed without starving interactive traffic)
+BROADCAST_RATE = 18.0        # dedicated token bucket (leaves ~10 req/s headroom for normal commands)
+BROADCAST_BURST = 20.0
 PROGRESS_INTERVAL = 5.0      # refresh progress panel every N seconds (non-blocking)
-DEAD_BATCH_SIZE = 100        # bulk-update dead targets in MongoDB every N dead hits
+DEAD_BATCH_SIZE = 100        # bulk-delete dead targets from DB every N dead hits
 NOFWD_ABORT_STREAK = 8       # abort if this many targets IN A ROW say "can't be forwarded/copied"
 USE_COPY = False             # False = forward_message (keeps original "Forwarded from" tag)
 COMMANDS: list[tuple[str, str]] = []  # hidden -> not in "/" menu, not in help pages
+
+_PENDING: OrderedDict[str, dict] = OrderedDict()
 
 _DEAD_HINTS = (
     "chat not found",
@@ -58,6 +64,30 @@ class _Abort(Exception):
     """Raised when the replied message itself can't be sent (so every send would fail)."""
 
 
+class _BroadcastPacer:
+    """Dedicated token bucket so broadcast stays fast (~18 msg/s) without slowing normal bot commands."""
+
+    def __init__(self, rate: float = BROADCAST_RATE, burst: float = BROADCAST_BURST):
+        self.rate = rate
+        self.capacity = burst
+        self.tokens = burst
+        self.updated = time.monotonic()
+        self._lock = asyncio.Lock()
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            self.tokens = min(self.capacity, self.tokens + (now - self.updated) * self.rate)
+            self.updated = now
+            if self.tokens >= 1.0:
+                self.tokens -= 1.0
+                return
+            wait = (1.0 - self.tokens) / self.rate
+            self.tokens = 0.0
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+
 def _secs(v) -> float:
     """RetryAfter.retry_after is an int or timedelta -> seconds."""
     return v.total_seconds() if hasattr(v, "total_seconds") else float(v)
@@ -74,6 +104,58 @@ def _fmt_dur(secs: float) -> str:
     return f"{s}s"
 
 
+def _scope_label(scope: str) -> str:
+    if scope in ("groups", "chats", "-g"):
+        return "Groups Only"
+    if scope in ("users", "-u"):
+        return "Users Only"
+    return "Groups + Users"
+
+
+def _new_pending(info: dict) -> str:
+    tok = secrets.token_hex(4)
+    _PENDING[tok] = info
+    while len(_PENDING) > 200:
+        _PENDING.popitem(last=False)
+    return tok
+
+
+def _select_scope_panel(
+    tok: str,
+    groups_cnt: int,
+    users_cnt: int,
+    *,
+    use_copy: bool = USE_COPY,
+) -> rp.RichPanel:
+    mode_lbl = "Copy (no tag)" if use_copy else "Forward (with tag)"
+    total = groups_cnt + users_cnt
+    return rp.RichPanel(
+        blocks=[
+            rp.quote("Broadcast Target Selector", emoji_id=config.MAIN_COMMANDS_EMOJI_ID, fallback="📡"),
+            rp.para(
+                f"• <b>Mode:</b> {mode_lbl}\n"
+                f"• <b>Groups:</b> <code>{groups_cnt:,}</code>\n"
+                f"• <b>Users:</b> <code>{users_cnt:,}</code>\n"
+                f"• <b>Total:</b> <code>{total:,}</code>\n\n"
+                f"Choose where to broadcast this message.\n"
+                f"Inactive/blocked users &amp; groups will be <b>removed from DB</b> automatically."
+            ),
+            rp.divider(),
+            rp.row(
+                rp.btn(f"Groups Only ({groups_cnt:,})", f"bcast:go:{tok}:groups", style="primary", icon=config.PREMIUM_EMOJIS["🌐"]),
+                rp.btn(f"Users Only ({users_cnt:,})", f"bcast:go:{tok}:users", style="primary", icon=config.PREMIUM_EMOJIS["👤"]),
+            ),
+            rp.row(
+                rp.btn(f"Both ({total:,})", f"bcast:go:{tok}:all", style="success", icon=config.PREMIUM_EMOJIS["⚡"]),
+            ),
+            rp.row(
+                rp.btn("Cancel", f"bcast:abort:{tok}", style="danger", icon=config.NAV_CLOSE_EMOJI_ID),
+            ),
+            rp.footer(),
+        ]
+    )
+
+
 async def _send(
     ctx: ContextTypes.DEFAULT_TYPE,
     target: int,
@@ -84,10 +166,11 @@ async def _send(
     use_copy: bool | None = None,
 ):
     copy_mode = USE_COPY if use_copy is None else use_copy
+    rl_args = {"low_priority": True}
     if copy_mode:
-        await ctx.bot.copy_message(target, from_chat, msg_id, reply_markup=markup)
+        await ctx.bot.copy_message(target, from_chat, msg_id, reply_markup=markup, rate_limit_args=rl_args)
     else:
-        await ctx.bot.forward_message(target, from_chat, msg_id)
+        await ctx.bot.forward_message(target, from_chat, msg_id, rate_limit_args=rl_args)
 
 
 async def _forward(
@@ -100,6 +183,7 @@ async def _forward(
     *,
     use_copy: bool | None = None,
     flood_state: dict | None = None,
+    pacer: _BroadcastPacer | None = None,
 ) -> str:
     """Send once (retry once on flood-wait). Returns 'ok' | 'fail' | 'dead' | 'nofwd'."""
     for attempt in (1, 2):
@@ -107,6 +191,8 @@ async def _forward(
             wait_for = flood_state["until"] - time.monotonic()
             if wait_for > 0:
                 await asyncio.sleep(min(wait_for, 30.0))
+        if pacer is not None:
+            await pacer.acquire()
         try:
             await _send(ctx, target, from_chat, msg_id, markup, use_copy=use_copy)
             return "ok"
@@ -157,18 +243,19 @@ def _progress_panel(
     speed: float = 0.0,
     elapsed: float = 0.0,
     use_copy: bool = USE_COPY,
+    scope: str = "all",
 ) -> rp.RichPanel:
     pct = int((done / total) * 100) if total else 0
     mode_lbl = "Copy" if use_copy else "Forward (with tag)"
     speed_line = f"\n• Speed: <code>{speed:.1f} msg/s</code> • Elapsed: <code>{_fmt_dur(elapsed)}</code>" if elapsed > 0 else ""
     return rp.RichPanel(
         blocks=[
-            rp.quote("Broadcasting...", emoji_id=config.MAIN_COMMANDS_EMOJI_ID, fallback="📡"),
+            rp.quote(f"Broadcasting — {_scope_label(scope)}", emoji_id=config.MAIN_COMMANDS_EMOJI_ID, fallback="📡"),
             rp.para(
                 f"• Mode: <b>{mode_lbl}</b> • Workers: <code>{CONCURRENCY}</code>\n"
-                f"• Processed: <code>{done}/{total}</code> (<b>{pct}%</b>)\n"
-                f"• Sent: <code>{sent}</code> • Failed: <code>{failed}</code>\n"
-                f"• Marked Inactive: <code>{dead}</code>{speed_line}"
+                f"• Processed: <code>{done:,}/{total:,}</code> (<b>{pct}%</b>)\n"
+                f"• Sent: <code>{sent:,}</code> • Failed: <code>{failed:,}</code>\n"
+                f"• Removed Inactive: <code>{dead:,}</code>{speed_line}"
             ),
             rp.divider(),
             rp.row(rp.btn("Cancel Broadcast", "bcast:cancel", style="danger", icon=config.NAV_CLOSE_EMOJI_ID)),
@@ -187,15 +274,18 @@ def _final_panel(
     *,
     elapsed: float = 0.0,
     use_copy: bool = USE_COPY,
+    scope: str = "all",
+    removed_total: int | None = None,
 ) -> rp.RichPanel:
     head = "Broadcast Stopped ❌" if reason else "Broadcast Complete ✅"
     mode_lbl = "Copy" if use_copy else "Forward (with tag)"
+    rm_cnt = dead if removed_total is None else removed_total
     body = (
-        f"• Mode: <b>{mode_lbl}</b>\n"
-        f"• Processed: <code>{done}/{total}</code>\n"
-        f"• Sent: <code>{sent}</code>\n"
-        f"• Failed: <code>{failed}</code>\n"
-        f"• Marked Inactive: <code>{dead}</code>"
+        f"• Scope: <b>{_scope_label(scope)}</b> • Mode: <b>{mode_lbl}</b>\n"
+        f"• Processed: <code>{done:,}/{total:,}</code>\n"
+        f"• Sent: <code>{sent:,}</code>\n"
+        f"• Failed: <code>{failed:,}</code>\n"
+        f"• Removed from DB: <code>{rm_cnt:,}</code>"
     )
     if elapsed > 0:
         avg = done / max(elapsed, 0.1)
@@ -241,26 +331,29 @@ async def _run(
     markup=None,
     *,
     use_copy: bool = USE_COPY,
+    scope: str = "all",
 ):
-    """High-speed concurrent broadcast worker pool with bulk DB dead-marking and live stats."""
+    """High-speed paced concurrent broadcast worker pool that permanently removes dead targets from DB."""
     total = len(targets)
-    done = sent = failed = dead = streak = 0
+    done = sent = failed = dead = removed_db = streak = 0
     reason: str | None = None
     abort_err: str | None = None
     started_at = time.monotonic()
     flood_state = {"until": 0.0}
+    pacer = _BroadcastPacer(BROADCAST_RATE, BROADCAST_BURST)
 
     dead_buf: dict[str, list[int]] = {"chats": [], "users": []}
     idx = 0
     stop_event = asyncio.Event()
 
     async def flush_dead(force: bool = False):
+        nonlocal removed_db
         for col in ("chats", "users"):
             if dead_buf[col] and (force or len(dead_buf[col]) >= DEAD_BATCH_SIZE):
                 batch = dead_buf[col][:]
                 dead_buf[col].clear()
                 with suppress(Exception):
-                    await dbase.mark_broadcast_dead_bulk(col, batch)
+                    removed_db += await dbase.remove_broadcast_dead_bulk(col, batch)
 
     async def worker():
         nonlocal idx, done, sent, failed, dead, streak, abort_err
@@ -283,6 +376,7 @@ async def _run(
                     markup,
                     use_copy=use_copy,
                     flood_state=flood_state,
+                    pacer=pacer,
                 )
             except _Abort as e:
                 abort_err = str(e)
@@ -320,7 +414,17 @@ async def _run(
                     await _edit_status(
                         ctx,
                         status,
-                        _progress_panel(done, total, sent, failed, dead, speed=spd, elapsed=el, use_copy=use_copy),
+                        _progress_panel(
+                            done,
+                            total,
+                            sent,
+                            failed,
+                            dead,
+                            speed=spd,
+                            elapsed=el,
+                            use_copy=use_copy,
+                            scope=scope,
+                        ),
                     )
 
     reporter = asyncio.create_task(progress_reporter(), name="bcast_progress")
@@ -340,6 +444,10 @@ async def _run(
         with suppress(asyncio.CancelledError):
             await reporter
         await flush_dead(force=True)
+        # Also remove any previously flagged inactive rows from the active DB
+        with suppress(Exception):
+            purged = await dbase.purge_inactive_targets(scope)
+            removed_db += purged.get("users", 0) + purged.get("groups", 0)
         ctx.application.bot_data["broadcast_running"] = False
         ctx.application.bot_data["broadcast_cancel"] = False
 
@@ -347,8 +455,31 @@ async def _run(
     await _edit_status(
         ctx,
         status,
-        _final_panel(owner, done, total, sent, failed, dead, reason, elapsed=elapsed, use_copy=use_copy),
+        _final_panel(
+            owner,
+            done,
+            total,
+            sent,
+            failed,
+            dead,
+            reason,
+            elapsed=elapsed,
+            use_copy=use_copy,
+            scope=scope,
+            removed_total=max(dead, removed_db),
+        ),
     )
+
+
+async def _load_targets(scope: str) -> list[tuple[str, int]]:
+    targets: list[tuple[str, int]] = []
+    if scope in ("all", "groups", "chats", "-g"):
+        chats = await dbase.get_broadcast_chats()
+        targets.extend(("chats", c) for c in chats)
+    if scope in ("all", "users", "-u"):
+        users = await dbase.get_broadcast_users()
+        targets.extend(("users", u) for u in users)
+    return targets
 
 
 async def broadcast_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -359,19 +490,27 @@ async def broadcast_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # 2) must reply to the message that should be broadcast
     src = msg.reply_to_message
     if not src:
-        await say(
+        await rp.send_panel(
             ctx,
             chat.id,
-            T("<blockquote>Reply to the message you want to broadcast with <code>/broadcast</code> (or <code>/broadcast groups|users</code>).</blockquote>"),
+            rp.quick_panel(
+                "Broadcast Usage",
+                "Reply to any message with <code>/broadcast</code> to choose:\n"
+                "• <b>Groups Only</b>\n"
+                "• <b>Users Only</b>\n"
+                "• <b>Both (Groups + Users)</b>\n\n"
+                "Tip: add <code>copy</code> (<code>/broadcast copy</code>) to send without the forwarding tag.",
+                fallback_emoji="📡",
+            ),
             reply_to=msg.message_id,
         )
         return
     # 3) one broadcast at a time
     if ctx.application.bot_data.get("broadcast_running"):
-        await say(
+        await rp.send_panel(
             ctx,
             chat.id,
-            T("<blockquote>A broadcast is already running, wait for it to finish.</blockquote>"),
+            rp.quick_panel("Broadcast Active", "A broadcast is already running — wait for it to finish or cancel it.", fallback_emoji="⚠️"),
             reply_to=msg.message_id,
         )
         return
@@ -379,31 +518,50 @@ async def broadcast_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     args_low = [a.lower() for a in (ctx.args or [])]
     use_copy = "copy" in args_low or "-c" in args_low
     scope_args = [a for a in args_low if a not in ("copy", "-c", "forward", "fwd", "-f")]
-    scope = scope_args[0] if scope_args else "all"
 
-    targets: list[tuple[str, int]] = []
-    if scope in ("all", "groups", "chats", "-g"):
-        chats = await dbase.get_broadcast_chats()
-        targets.extend(("chats", c) for c in chats)
-    if scope in ("all", "users", "-u"):
-        users = await dbase.get_broadcast_users()
-        targets.extend(("users", u) for u in users)
-
-    if not targets:
-        await say(ctx, chat.id, T("<blockquote>No active users or chats found.</blockquote>"), reply_to=msg.message_id)
+    # If an explicit scope arg is supplied, launch immediately; otherwise open the Rich Panel selector!
+    if scope_args and scope_args[0] in ("all", "both", "groups", "chats", "-g", "users", "-u"):
+        raw_scope = scope_args[0]
+        scope = "all" if raw_scope == "both" else ("groups" if raw_scope in ("groups", "chats", "-g") else ("users" if raw_scope in ("users", "-u") else "all"))
+        targets = await _load_targets(scope)
+        if not targets:
+            await say(ctx, chat.id, T("<blockquote>No active users or chats found.</blockquote>"), reply_to=msg.message_id)
+            return
+        ctx.application.bot_data["broadcast_running"] = True
+        ctx.application.bot_data["broadcast_cancel"] = False
+        status = await rp.send_panel(
+            ctx,
+            chat.id,
+            _progress_panel(0, len(targets), 0, 0, 0, use_copy=use_copy, scope=scope),
+            reply_to=msg.message_id,
+        )
+        ctx.application.create_task(
+            _run(ctx, status, user, chat.id, src.message_id, targets, src.reply_markup, use_copy=use_copy, scope=scope)
+        )
         return
 
-    ctx.application.bot_data["broadcast_running"] = True
-    ctx.application.bot_data["broadcast_cancel"] = False
+    # Open interactive Rich Panel selector (Groups Only / Users Only / Both)
+    try:
+        st = await dbase.db_stats(force=True)
+        g_cnt = st["active_groups"]
+        u_cnt = st["active_users"]
+    except Exception:
+        g_cnt = u_cnt = 0
 
-    status = await rp.send_panel(
+    tok = _new_pending(
+        {
+            "from_chat": chat.id,
+            "src_msg_id": src.message_id,
+            "markup": src.reply_markup,
+            "owner_id": user.id,
+            "use_copy": use_copy,
+        }
+    )
+    await rp.send_panel(
         ctx,
         chat.id,
-        _progress_panel(0, len(targets), 0, 0, 0, use_copy=use_copy),
+        _select_scope_panel(tok, g_cnt, u_cnt, use_copy=use_copy),
         reply_to=msg.message_id,
-    )
-    ctx.application.create_task(
-        _run(ctx, status, user, chat.id, src.message_id, targets, src.reply_markup, use_copy=use_copy)
     )
 
 
@@ -414,10 +572,64 @@ async def broadcast_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if qy.from_user.id not in BROADCAST_OWNER_IDS:
         await qy.answer("Owner only.", show_alert=True)
         return
-    if qy.data == "bcast:cancel":
+
+    data = qy.data
+    if data == "bcast:cancel":
         ctx.application.bot_data["broadcast_cancel"] = True
         await qy.answer("Stopping broadcast...")
         return
+
+    parts = data.split(":")
+    if len(parts) == 3 and parts[1] == "abort":
+        _PENDING.pop(parts[2], None)
+        await qy.answer("Cancelled.")
+        await rp.edit_panel(
+            qy,
+            rp.quick_panel("Broadcast Cancelled", "No messages were sent.", fallback_emoji="❌"),
+        )
+        return
+
+    if len(parts) == 4 and parts[1] == "go":
+        tok, scope = parts[2], parts[3]
+        info = _PENDING.pop(tok, None)
+        if not info:
+            await qy.answer("This broadcast menu has expired. Run /broadcast again.", show_alert=True)
+            return
+        if ctx.application.bot_data.get("broadcast_running"):
+            await qy.answer("A broadcast is already running!", show_alert=True)
+            return
+
+        await qy.answer(f"Starting broadcast ({_scope_label(scope)})...")
+        targets = await _load_targets(scope)
+        if not targets:
+            await rp.edit_panel(
+                qy,
+                rp.quick_panel("Broadcast Skipped", "No active targets found for the selected scope.", fallback_emoji="⚠️"),
+            )
+            return
+
+        ctx.application.bot_data["broadcast_running"] = True
+        ctx.application.bot_data["broadcast_cancel"] = False
+        use_copy = bool(info.get("use_copy", USE_COPY))
+        await rp.edit_panel(
+            qy,
+            _progress_panel(0, len(targets), 0, 0, 0, use_copy=use_copy, scope=scope),
+        )
+        ctx.application.create_task(
+            _run(
+                ctx,
+                qy.message,
+                qy.from_user,
+                info["from_chat"],
+                info["src_msg_id"],
+                targets,
+                info.get("markup"),
+                use_copy=use_copy,
+                scope=scope,
+            )
+        )
+        return
+
     await qy.answer()
 
 

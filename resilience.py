@@ -108,6 +108,7 @@ class MaxTierRateLimiter(BaseRateLimiter):
         self._max_retries = max_retries
         self._max_queue = max_inflight_queue
         self._inflight = 0
+        self._normal_inflight = 0
         self._lock = asyncio.Lock()
 
         self.stats: dict[str, int] = defaultdict(int)
@@ -187,6 +188,7 @@ class MaxTierRateLimiter(BaseRateLimiter):
             return await callback(*args, **kwargs)
 
         is_high = endpoint in _HIGH_PRIORITY_ENDPOINTS
+        is_low = isinstance(rate_limit_args, dict) and bool(rate_limit_args.get("low_priority"))
         chat_id = self._extract_chat_id(data)
 
         # Load shedding if queue saturates under extreme spam spikes
@@ -194,10 +196,18 @@ class MaxTierRateLimiter(BaseRateLimiter):
             self.stats["shed_overload"] += 1
             raise TimedOut(f"Load-shed low-priority endpoint {endpoint} (inflight={self._inflight})")
 
+        # Yield low-priority background traffic (e.g. broadcast) while interactive commands are inflight
+        if is_low and self._normal_inflight > 0:
+            await asyncio.sleep(0.06)
+
         self._inflight += 1
+        if not is_low:
+            self._normal_inflight += 1
         self.stats["requests"] += 1
         try:
             for attempt in range(self._max_retries + 1):
+                if is_low and self._normal_inflight > 0:
+                    await asyncio.sleep(0.05)
                 await self._wait_slot(endpoint, chat_id, is_high)
                 try:
                     return await callback(*args, **kwargs)
@@ -207,7 +217,8 @@ class MaxTierRateLimiter(BaseRateLimiter):
                     now = time.monotonic()
                     if chat_id is not None:
                         self._chat_cooldowns.set(chat_id, now + secs + 0.5, ttl=max(60.0, secs + 30.0))
-                    if secs >= 15.0:
+                    # Avoid pausing interactive commands when a low-priority broadcast hits a short 429
+                    if (not is_low and secs >= 15.0) or (is_low and secs >= 30.0):
                         self._global_cooldown_until = max(self._global_cooldown_until, now + min(secs, 20.0))
                     if attempt >= self._max_retries or secs > 45.0:
                         raise
@@ -231,6 +242,8 @@ class MaxTierRateLimiter(BaseRateLimiter):
                     await asyncio.sleep(backoff)
         finally:
             self._inflight -= 1
+            if not is_low:
+                self._normal_inflight -= 1
 
 
 class CommandThrottle:

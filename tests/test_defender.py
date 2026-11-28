@@ -550,11 +550,20 @@ class TestResilienceAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bad_calls, 1)
 
     def test_broadcast_and_stats_modules(self):
-        # Broadcast must stay hidden from help/menu, default to forward (with tag), and run concurrently
+        # Broadcast must stay hidden from help/menu, default to forward (with tag), have Rich Panel scope selector & pacer
         self.assertEqual(broadcast.COMMANDS, [])
         self.assertIn(config.BOT_OWNER_ID, broadcast.BROADCAST_OWNER_IDS)
         self.assertFalse(broadcast.USE_COPY)
-        self.assertGreaterEqual(broadcast.CONCURRENCY, 20)
+        self.assertGreaterEqual(broadcast.CONCURRENCY, 12)
+        self.assertLessEqual(broadcast.BROADCAST_RATE, 22.0)
+
+        sel_html, sel_kb = broadcast._select_scope_panel("tok1", 120, 5000).to_html_and_markup()
+        self.assertIn("120", sel_html)
+        self.assertIn("5,000", sel_html)
+        self.assertEqual(sel_kb.inline_keyboard[0][0].callback_data, "bcast:go:tok1:groups")
+        self.assertEqual(sel_kb.inline_keyboard[0][1].callback_data, "bcast:go:tok1:users")
+        self.assertEqual(sel_kb.inline_keyboard[1][0].callback_data, "bcast:go:tok1:all")
+        self.assertEqual(sel_kb.inline_keyboard[2][0].callback_data, "bcast:abort:tok1")
 
         class _FakeUser:
             id = 42
@@ -569,8 +578,9 @@ class TestResilienceAsync(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(prog_kb)
         self.assertEqual(prog_kb.inline_keyboard[0][0].callback_data, "bcast:cancel")
 
-        fin_html, fin_kb = broadcast._final_panel(_FakeUser(), 200, 200, 195, 5, 3).to_html_and_markup()
+        fin_html, fin_kb = broadcast._final_panel(_FakeUser(), 200, 200, 195, 5, 3, removed_total=3).to_html_and_markup()
         self.assertIn("195", fin_html)
+        self.assertIn("3", fin_html)
         self.assertIsNotNone(fin_kb)
 
         self.assertEqual(stats.COMMANDS[0][0], "stats")

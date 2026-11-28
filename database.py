@@ -125,7 +125,9 @@ async def init_db(uri: str | None = None, db_name: str | None = None) -> None:
     # Indexes (sparse=True on unique ID fields keeps existing legacy collections safe)
     await _ensure_index(users, "user_id", unique=True, sparse=True)
     await _ensure_index(users, "username_lower")
+    await _ensure_index(users, "active")
     await _ensure_index(groups, "chat_id", unique=True, sparse=True)
+    await _ensure_index(groups, "active")
     await _ensure_index(user_chats, [("user_id", 1), ("chat_id", 1)], unique=True)
     await _ensure_index(user_chats, "chat_id")
     await _ensure_index(guardian, "chat_id", unique=True, sparse=True)
@@ -165,16 +167,45 @@ async def close_db() -> None:
         _db = None
 
 
-async def db_stats() -> dict[str, int]:
+_STATS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_STATS_CACHE_TTL = 15.0
+
+
+def invalidate_stats_cache() -> None:
+    _STATS_CACHE["ts"] = 0.0
+    _STATS_CACHE["data"] = None
+
+
+async def count_users() -> int:
     _ensure_db()
-    return {
-        "users": await users.count_documents({}),
-        "active_users": await users.count_documents({"active": {"$ne": False}}),
-        "groups": await groups.count_documents({}),
-        "active_groups": await groups.count_documents({"active": {"$ne": False}}),
-        "gmuted": await gmute.count_documents({}),
-        "gbanned": await gban.count_documents({}),
+    return int(await users.estimated_document_count())
+
+
+async def count_groups() -> int:
+    _ensure_db()
+    return int(await groups.estimated_document_count())
+
+
+async def db_stats(*, force: bool = False) -> dict[str, int]:
+    _ensure_db()
+    now = time.monotonic()
+    if not force and _STATS_CACHE["data"] is not None and (now - _STATS_CACHE["ts"]) < _STATS_CACHE_TTL:
+        return dict(_STATS_CACHE["data"])
+    total_u = int(await users.estimated_document_count())
+    total_g = int(await groups.estimated_document_count())
+    dead_u = int(await users.count_documents({"active": False}))
+    dead_g = int(await groups.count_documents({"active": False}))
+    data = {
+        "users": total_u,
+        "active_users": max(0, total_u - dead_u),
+        "groups": total_g,
+        "active_groups": max(0, total_g - dead_g),
+        "gmuted": int(await gmute.estimated_document_count()),
+        "gbanned": int(await gban.estimated_document_count()),
     }
+    _STATS_CACHE["ts"] = now
+    _STATS_CACHE["data"] = data
+    return dict(data)
 
 
 async def detailed_stats() -> dict[str, Any]:
@@ -275,6 +306,40 @@ async def mark_broadcast_dead_bulk(col: str, target_ids: list[int]) -> None:
             {"user_id": {"$in": ids}},
             {"$set": {"active": False, "dead_at": now}},
         )
+    invalidate_stats_cache()
+
+
+async def remove_broadcast_dead_bulk(col: str, target_ids: list[int]) -> int:
+    """Permanently delete inactive/dead users or groups from the active DB collections."""
+    if not target_ids:
+        return 0
+    _ensure_db()
+    ids = [int(x) for x in target_ids]
+    deleted = 0
+    if col in ("chats", "groups"):
+        res = await groups.delete_many({"chat_id": {"$in": ids}})
+        deleted = int(res.deleted_count)
+    elif col == "users":
+        res = await users.delete_many({"user_id": {"$in": ids}})
+        deleted = int(res.deleted_count)
+    if deleted:
+        invalidate_stats_cache()
+    return deleted
+
+
+async def purge_inactive_targets(scope: str = "all") -> dict[str, int]:
+    """Delete any documents flagged active=False from active users/groups collections."""
+    _ensure_db()
+    removed = {"users": 0, "groups": 0}
+    if scope in ("all", "groups", "chats"):
+        res_g = await groups.delete_many({"active": False})
+        removed["groups"] = int(res_g.deleted_count)
+    if scope in ("all", "users"):
+        res_u = await users.delete_many({"active": False})
+        removed["users"] = int(res_u.deleted_count)
+    if removed["users"] or removed["groups"]:
+        invalidate_stats_cache()
+    return removed
 
 
 async def migrate_group_id(old_chat_id: int, new_chat_id: int) -> None:

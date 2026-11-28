@@ -111,7 +111,7 @@ async def home_panel(ctx: ContextTypes.DEFAULT_TYPE, user) -> rp.RichPanel:
     try:
         stats = await dbase.db_stats()
     except Exception:
-        stats = {"active_users": 0, "active_groups": 0, "gmuted": 0, "gbanned": 0}
+        stats = {"users": 0, "active_users": 0, "groups": 0, "active_groups": 0, "gmuted": 0, "gbanned": 0}
     add_url = (
         f"https://t.me/{username}?startgroup=true"
         "&admin=delete_messages+restrict_members+ban_users+pin_messages+invite_users+change_info+promote_members"
@@ -142,10 +142,10 @@ async def home_panel(ctx: ContextTypes.DEFAULT_TYPE, user) -> rp.RichPanel:
             rp.para(what_i_do),
             rp.expandable_quote(
                 f"⚡ Live Metrics\n"
-                f"• Users: {stats['active_users']:,}\n"
-                f"• Groups: {stats['active_groups']:,}\n"
+                f"• Total Users: {stats.get('users', stats.get('active_users', 0)):,}\n"
+                f"• Total Groups: {stats.get('groups', stats.get('active_groups', 0)):,}\n"
                 f"• Unauthorized Dictionary: {wordfilter.WORD_DB.total_count:,} terms\n"
-                f"• Global Mutes: {stats['gmuted']} • Global Bans: {stats['gbanned']}\n"
+                f"• Global Mutes: {stats.get('gmuted', 0)} • Global Bans: {stats.get('gbanned', 0)}\n"
                 f"• Uptime: {_uptime_str()}"
             ),
             rp.divider(),
