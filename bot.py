@@ -40,6 +40,7 @@ from modules import (
     startlogs,
     stats,
     tagall,
+    updatepost,
     uploader,
     userinfo,
     welcome,
@@ -188,6 +189,7 @@ def build_application(token: str | None = None) -> Application:
     snipe.register(app)
     broadcast.register(app)
     startlogs.register(app)
+    updatepost.register(app)
     backup.register(app)
     admin.register(app)
     antiflood.register(app)

@@ -18,6 +18,7 @@ from __future__ import annotations
 import html as _html
 import logging
 import re
+import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,6 +26,13 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyP
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
+from telegram.warnings import PTBUserWarning
+
+warnings.filterwarnings(
+    "ignore",
+    message=r".*Bot\.edit_message_text.*",
+    category=PTBUserWarning,
+)
 
 import config
 from common import B, F, T, pe, private_effect_kwargs, strip_custom_emojis

@@ -48,6 +48,7 @@ from modules import (
     startlogs,
     stats,
     tagall,
+    updatepost,
     uploader,
     userinfo,
     welcome,
@@ -439,6 +440,16 @@ class TestModulePureLogic(unittest.TestCase):
         res_card = request_mod._result_panel("Eren Yeager", 4242, "eren", True, fake_adm, True)
         self.assertEqual(res_card["blocks"][0]["text"][0]["custom_emoji_id"], request_mod.ACCEPTED_EMOJI_ID)
         self.assertIn("request", [k for k, *_ in panels.HELP_SECTIONS])
+
+        # Nobara /sendpost interactive Rich Panel update post
+        fake_ctx2 = SimpleNamespace(application=SimpleNamespace(bot_data={"me": SimpleNamespace(username="Nobara_Xprobot")}))
+        main_upd = updatepost.build_update_main_panel(fake_ctx2).to_rich_payload()
+        btn_blocks = [b for b in main_upd["blocks"] if b["type"] == "buttons"]
+        self.assertEqual(len(btn_blocks), 4)  # 3 rows of 2 major updates + 1 action row
+        for key in updatepost.UPDATE_SECTIONS:
+            det = updatepost.build_update_detail_panel(fake_ctx2, key).to_rich_payload()
+            self.assertEqual(det["blocks"][0]["type"], "blockquote")
+        self.assertEqual(updatepost.COMMANDS, [])
 
 
 class TestResilienceAsync(unittest.IsolatedAsyncioTestCase):
