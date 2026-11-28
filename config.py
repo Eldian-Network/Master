@@ -90,7 +90,10 @@ SUPPORT_CHAT: str = os.getenv("SUPPORT_CHAT", "@Eldian_Bot_Support").strip()
 SUPPORT_URL: str = os.getenv("SUPPORT_URL", "https://t.me/Eldian_Bot_Support").strip()
 OWNER_URL: str = os.getenv("OWNER_URL", f"tg://user?id={BOT_OWNER_ID}").strip()
 SOURCE_URL: str = os.getenv("SOURCE_URL", "https://github.com/").strip()
-FOOTER_TEXT: str = os.getenv("FOOTER_TEXT", "Powered by Guardian Defender Network").strip()
+_raw_footer = os.getenv("FOOTER_TEXT", "Powered by Eldian Network").strip()
+if _raw_footer.lower() == "powered by guardian defender network":
+    _raw_footer = "Powered by Eldian Network"
+FOOTER_TEXT: str = _raw_footer
 
 # ───────────────────────── UI / RICH PANEL SWITCHES ─────────────────────────
 RICH_PANELS: bool = os.getenv("RICH_PANELS", "1") != "0"
