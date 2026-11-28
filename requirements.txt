@@ -1,0 +1,8 @@
+python-telegram-bot>=21.6,<23.0
+pymongo>=4.10.0
+python-dotenv>=1.0.1
+Pillow>=10.0.0
+# Optional for NSFW AI detection (install when running NSFW Guard):
+# nudenet>=3.4.0
+# onnxruntime>=1.17.0
+# numpy>=1.26.0

@@ -1,0 +1,444 @@
+"""Comprehensive unit & integration tests for Group Defender Bot (PTB)."""
+from __future__ import annotations
+
+import json
+import unittest
+
+import bot as bot_main
+import config
+import replies
+import resilience
+import rich_panel as rp
+from cache import TTLCache
+from common import (
+    B,
+    F,
+    T,
+    esc,
+    mention,
+    parse_button_rows,
+    private_effect_kwargs,
+    strip_button_icons,
+    strip_custom_emojis,
+)
+from modules import (
+    admin,
+    alive,
+    announcements,
+    antiflood,
+    backup,
+    broadcast,
+    cleancommand,
+    couple,
+    defender,
+    filters_mod,
+    fonts,
+    fun,
+    guardian,
+    locks,
+    logchannel,
+    nightmode,
+    nsfw,
+    panels,
+    purge,
+    roleassign,
+    snipe,
+    startlogs,
+    stats,
+    tagall,
+    uploader,
+    userinfo,
+    welcome,
+    wordfilter,
+)
+
+
+class TestFontAndRichPanel(unittest.TestCase):
+    def test_fancy_font_schema(self):
+        self.assertEqual(F("abcXYZ"), "𝒂𝒃𝒄𝑿𝒀𝒁")
+        self.assertEqual(F("123 !@#"), "123 !@#")
+
+    def test_html_safe_T(self):
+        out = T('<b>Hello</b> <code>.setdelay 5m</code> @Eldian_Bot_Support <tg-emoji emoji-id="5411508005248187931">🛡</tg-emoji>')
+        self.assertIn("<b>𝑯𝒆𝒍𝒍𝒐</b>", out)
+        self.assertIn("<code>.setdelay 5m</code>", out)
+        self.assertIn("@Eldian_Bot_Support", out)
+        self.assertIn('<tg-emoji emoji-id="5411508005248187931">🛡</tg-emoji>', out)
+
+    def test_styled_button_and_rich_panel(self):
+        panel = panels.help_module_panel(0)
+        payload = panel.to_rich_payload()
+        self.assertIn("blocks", payload)
+        self.assertGreaterEqual(len(payload["blocks"]), 4)
+
+        html_text, markup = panel.to_html_and_markup()
+        self.assertIn("<blockquote>", html_text)
+        self.assertIsNotNone(markup)
+        flat = [btn for row in markup.inline_keyboard for btn in row]
+        self.assertGreaterEqual(len(flat), 4)
+        # Verify style & icon_custom_emoji_id serialize into Telegram Bot API dict
+        first_dict = flat[0].to_dict()
+        self.assertEqual(first_dict.get("style"), "primary")
+        self.assertEqual(first_dict.get("icon_custom_emoji_id"), config.NAV_PREV_EMOJI_ID)
+
+        # Verify fallback stripping removes icon_custom_emoji_id while preserving style
+        stripped = strip_button_icons(markup)
+        stripped_first = stripped.inline_keyboard[0][0].to_dict()
+        self.assertNotIn("icon_custom_emoji_id", stripped_first)
+        self.assertEqual(stripped_first.get("style"), "primary")
+        self.assertNotIn("<tg-emoji", strip_custom_emojis(html_text))
+
+
+class TestUnauthorizedWordlistAndMatcher(unittest.TestCase):
+    def test_json_dataset_has_over_2000_entries(self):
+        data = json.loads(config.UNAUTHORIZED_WORDS_FILE.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(data["total_count"], 2000)
+        self.assertGreaterEqual(len(data["words"]), 2000)
+        for cat in (
+            "english_profanity",
+            "hinglish_profanity",
+            "hindi_devanagari",
+            "nsfw_explicit_text",
+            "scam_phishing_spam",
+            "tos_illegal_fraud",
+            "harassment_threats",
+        ):
+            self.assertIn(cat, data["categories"])
+            self.assertGreater(len(data["categories"][cat]), 100)
+
+    def test_matcher_hits_and_evasion_bypasses(self):
+        wd = wordfilter.WORD_DB
+        # Direct English & Hinglish & Hindi Devanagari
+        self.assertIsNotNone(wd.match("what the fuck is this"))
+        self.assertIsNotNone(wd.match("abe chutiya hai kya"))
+        self.assertIsNotNone(wd.match("तू बहुत बड़ा कमीना है"))
+        # Scam & ToS phrase
+        self.assertIsNotNone(wd.match("join now for guaranteed profit and free bitcoin"))
+        self.assertIsNotNone(wd.match("selling fresh cvv dumps and bank logs"))
+        # Leetspeak + stretched letters + fancy bold-italic bypass!
+        self.assertIsNotNone(wd.match("sh1t f@ck b1tch"))
+        self.assertIsNotNone(wd.match("chuuuuutiyaaaaa"))
+        self.assertIsNotNone(wd.match(F("madarchod")))
+        self.assertIsNotNone(wd.match("f\u200bu\u200bc\u200bk you"))
+
+    def test_matcher_no_false_positives_and_allowlist(self):
+        wd = wordfilter.WORD_DB
+        clean_samples = [
+            "Good morning everyone! Welcome to our Python study group.",
+            "This land is beautiful and the flash sale starts tomorrow.",
+            "आज मौसम बहुत अच्छा है, सब लोग कैसे हैं?",
+            "Please share the class notes from yesterday.",
+            "Let's play chess or build a Telegram bot tonight!",
+        ]
+        for s in clean_samples:
+            self.assertIsNone(wd.match(s), f"False positive on: {s}")
+
+        # Allowlist override & custom words
+        self.assertIsNone(wd.match("fuck", allow_words=["fuck"]))
+        hit = wd.match("secretbadtoken here", custom_words=["secretbadtoken"])
+        self.assertEqual(hit, ("secretbadtoken", "custom"))
+
+
+class TestModulePureLogic(unittest.TestCase):
+    def test_guardian_delays(self):
+        self.assertEqual(guardian._parse_delay("5m"), 300)
+        self.assertEqual(guardian._parse_delay("2h"), 7200)
+        self.assertIsNone(guardian._parse_delay("invalid"))
+        self.assertIn("5 min", guardian._fmt_delay(300))
+        self.assertIn("OFF", guardian._fmt_delay(0))
+
+    def test_nsfw_pure_evaluation(self):
+        thr = nsfw._thresholds("normal", sticker=False)
+        res = nsfw._eval_dets(
+            [{"class": "FEMALE_BREAST_EXPOSED", "score": 0.85, "box": [10, 10, 200, 200]}],
+            (500, 500),
+            thr,
+        )
+        self.assertEqual(res["level"], 2)
+        self.assertEqual(nsfw._verdict([res], video=False), "nsfw")
+
+        safe_res = nsfw._eval_dets(
+            [{"class": "FACE_FEMALE", "score": 0.99, "box": [10, 10, 200, 200]}],
+            (500, 500),
+            thr,
+        )
+        self.assertEqual(safe_res["level"], 0)
+        self.assertEqual(nsfw._verdict([safe_res], video=False), "safe")
+
+    def test_defender_patterns(self):
+        self.assertEqual(defender._parse_duration("15m"), 900)
+        self.assertEqual(defender._parse_duration("2d"), 172800)
+        self.assertTrue(defender._INVITE_RE.search("Join https://t.me/+AbCdEf123"))
+        self.assertTrue(defender._LINK_RE.search("visit example.com now"))
+
+    def test_ptb_application_builds_all_handlers(self):
+        app = bot_main.build_application(token="123456:TEST_TOKEN_DO_NOT_CONNECT")
+        # Verify all strictly disjoint watcher handler groups are populated
+        for grp in (
+            config.ANTIFLOOD_GROUP,
+            config.FILTERS_GROUP,
+            config.NIGHTMODE_GROUP,
+            config.PANEL_GROUP,
+            0,
+            config.GLOBAL_ACTION_WATCHER_GROUP,
+            config.GUARDIAN_GROUP,
+            config.WORDFILTER_GROUP,
+            config.DEFENDER_GROUP,
+            config.LOCKS_GROUP,
+            config.NSFW_GROUP,
+            config.WELCOME_GROUP,
+            config.ANNOUNCEMENTS_GROUP,
+            config.LOGCHANNEL_POST_GROUP,
+            config.LOGCHANNEL_FWD_GROUP,
+            config.TRACKER_GROUP,
+            config.LOGCHANNEL_EVENT_GROUP,
+            config.CLEANCMD_GROUP,
+        ):
+            self.assertIn(grp, app.handlers, f"Missing handler group {grp}")
+            self.assertGreater(len(app.handlers[grp]), 0)
+
+    def test_private_effect_source_panel_replies_fonts_and_ported_modules(self):
+        # 1. message_effect_id only attached for private chats (chat_id > 0)
+        self.assertEqual(private_effect_kwargs(123456), {"message_effect_id": "5159385139981059251"})
+        self.assertEqual(private_effect_kwargs(-100123456), {})
+
+        # 2. source_code Rich Panel
+        src_html, src_kb = panels.source_code_panel().to_html_and_markup()
+        self.assertIn("Nobara", src_html)
+        self.assertIn("MakiZeninXrobot", src_html)
+        self.assertIn("Mikasa_Xprobot", src_html)
+        self.assertIn("https://github.com/Eldian-Network/Nobara", src_html)
+        self.assertIsNotNone(src_kb)
+
+        # 3. Interactive replies pool
+        for cat in ("me_admin_required", "user_owner", "ban_success", "couple_not_enough", "wordfilter"):
+            self.assertTrue(len(replies.pick(cat)) > 0)
+
+        # 4. Fonts module (39 styles + 2 keyboard pages)
+        self.assertEqual(len(fonts.STYLES), 39)
+        self.assertNotEqual(fonts.Fonts.gothic("Hello"), "Hello")
+        self.assertNotEqual(fonts.Fonts.smallcap("hello"), "hello")
+        self.assertEqual(len(fonts._page1_kb().inline_keyboard), 8)
+        self.assertEqual(len(fonts._page2_kb().inline_keyboard), 7)
+
+        # 5. Role hierarchy
+        roleassign.ensure_owner_is_hokage()
+        self.assertEqual(roleassign.get_hierarchy_level(config.BOT_OWNER_ID), 0)
+        self.assertTrue(roleassign.is_hokage(config.BOT_OWNER_ID))
+        self.assertEqual(roleassign.get_allowed_roles(config.BOT_OWNER_ID), ["Hokage", "Jonin", "Chunin", "Genin"])
+
+        # 6. Uploader accepts only images for /tgm
+        class _FakePhoto:
+            file_id = "photo123"
+        class _FakeMsgPhoto:
+            photo = [_FakePhoto()]
+            document = None
+        class _FakeDocVideo:
+            mime_type = "video/mp4"
+            file_id = "vid123"
+            file_name = "clip.mp4"
+        class _FakeMsgVideo:
+            photo = []
+            document = _FakeDocVideo()
+        self.assertEqual(uploader._extract_image_file(_FakeMsgPhoto())[0], "photo123")
+        self.assertIsNone(uploader._extract_image_file(_FakeMsgVideo())[0])
+
+        # 7. Announcements Rich Panel
+        ann_html, ann_kb = announcements._announcement_panel(-1001, True).to_html_and_markup()
+        self.assertEqual(ann_kb.inline_keyboard[0][0].callback_data, "ann:off:-1001")
+
+        # 8. Hidden staff commands stay hidden
+        self.assertEqual(snipe.COMMANDS, [])
+        self.assertEqual(len(fun.COMMAND_TO_CATEGORY), 25)
+
+    def test_ttl_cache_and_resilience_flood_guard(self):
+        c = TTLCache(maxsize=3, ttl=5.0)
+        c["a"] = 1
+        c["b"] = 2
+        c["c"] = 3
+        c["d"] = 4  # evicts 'a'
+        self.assertNotIn("a", c)
+        self.assertEqual(c["d"], 4)
+
+        throttle = resilience.CommandThrottle(max_burst=3, window_secs=5.0)
+        self.assertTrue(throttle.allow(777))
+        self.assertTrue(throttle.allow(777))
+        self.assertTrue(throttle.allow(777))
+        self.assertFalse(throttle.allow(777))
+        self.assertEqual(throttle.blocked_count, 1)
+
+        rstats = resilience.get_resilience_stats()
+        self.assertIn("flood_waits", rstats)
+        self.assertIn("shed", rstats)
+
+    def test_new_modules_pure_logic(self):
+        # Antiflood durations
+        self.assertEqual(antiflood.parse_duration("1h30m"), 5400)
+        self.assertEqual(antiflood.fmt_secs(5400), "1h 30m")
+
+        # Locks 34 locktypes + RTL + link classification + Rich Panel
+        self.assertEqual(len(locks.LOCKTYPES), 34)
+        self.assertTrue(locks._has_rtl("مرحبا بكم"))
+        self.assertFalse(locks._has_rtl("Hello world"))
+        self.assertEqual(locks._classify_link("https://t.me/+abc123", None), "invitelink")
+        self.assertEqual(locks._classify_link("https://t.me/my_helper_bot", None), "botlink")
+        self.assertEqual(locks._classify_link("https://example.com", None), "url")
+        lt_html, lt_kb = locks.build_locktypes_panel(show_back=True).to_html_and_markup()
+        self.assertIn("34", lt_html)
+        self.assertGreater(len(lt_kb.inline_keyboard), 10)
+
+        # Rose-style button parser (filters + welcome)
+        cleaned, rows = parse_button_rows(
+            "Hello!\n[Join](buttonurl://https://t.me/test:primary)\n[Rules](buttonurl://https://example.com:same:danger)"
+        )
+        self.assertEqual(cleaned, "Hello!")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(rows[0]), 2)
+        self.assertEqual(rows[0][0]["style"], "primary")
+        self.assertEqual(rows[0][1]["style"], "danger")
+
+        # Nightmode IST window check
+        from datetime import datetime
+        self.assertTrue(nightmode.is_night(datetime(2026, 1, 1, 2, 0, tzinfo=nightmode.IST)))
+        self.assertFalse(nightmode.is_night(datetime(2026, 1, 1, 14, 0, tzinfo=nightmode.IST)))
+
+        # Purge chunking
+        self.assertEqual(len(list(purge.divide_chunks(list(range(250)), 100))), 3)
+
+        # Hidden commands stay hidden
+        self.assertEqual(startlogs.COMMANDS, [])
+        self.assertEqual(broadcast.COMMANDS, [])
+        self.assertIn("log channel", config.MODULE_EMOJI)
+
+
+class TestResilienceAsync(unittest.IsolatedAsyncioTestCase):
+    async def test_rate_limiter_retries_floodwait_and_sheds_overload(self):
+        from telegram.error import RetryAfter, TimedOut
+
+        rl = resilience.MaxTierRateLimiter(
+            overall_rate=1000.0,
+            overall_burst=1000.0,
+            group_rate_per_min=6000.0,
+            max_retries=2,
+            max_inflight_queue=1,
+        )
+        calls = 0
+
+        async def flaky_send():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RetryAfter(0.05)
+            return "delivered"
+
+        result = await rl.process_request(
+            flaky_send, (), {}, "sendMessage", {"chat_id": -1001234}, None
+        )
+        self.assertEqual(result, "delivered")
+        self.assertEqual(rl.stats["flood_waits"], 1)
+        self.assertEqual(rl.stats["retries"], 1)
+
+        # Simulate saturated inflight queue -> low-priority endpoint is load-shed
+        rl._inflight = 1
+        with self.assertRaises(TimedOut):
+            await rl.process_request(
+                flaky_send, (), {}, "sendChatAction", {"chat_id": -1001234}, None
+            )
+        self.assertEqual(rl.stats["shed_overload"], 1)
+
+    def test_broadcast_and_stats_modules(self):
+        # Broadcast must stay hidden from help/menu
+        self.assertEqual(broadcast.COMMANDS, [])
+        self.assertIn(config.BOT_OWNER_ID, broadcast.BROADCAST_OWNER_IDS)
+
+        class _FakeUser:
+            id = 42
+            first_name = "Alice <Admin>"
+
+        m_obj = mention(_FakeUser())
+        self.assertIn("tg://user?id=42", m_obj)
+        self.assertEqual(esc("<b>&"), "&lt;b&gt;&amp;")
+
+        prog_html, prog_kb = broadcast._progress_panel(50, 200, 48, 2, 1).to_html_and_markup()
+        self.assertIn("50/200", prog_html)
+        self.assertIsNotNone(prog_kb)
+        self.assertEqual(prog_kb.inline_keyboard[0][0].callback_data, "bcast:cancel")
+
+        fin_html, fin_kb = broadcast._final_panel(_FakeUser(), 200, 200, 195, 5, 3).to_html_and_markup()
+        self.assertIn("195", fin_html)
+        self.assertIsNotNone(fin_kb)
+
+        self.assertEqual(stats.COMMANDS[0][0], "stats")
+        self.assertGreater(stats._memory_mb(), 0.0)
+        self.assertTrue(stats._uptime_str().endswith("s"))
+
+    def test_admin_promote_demote_rich_panels(self):
+        info = {
+            "chat_id": -100123456,
+            "target_id": 999,
+            "target_name": "Eldian Bots",
+            "by_id": 111,
+            "by_name": "Owner",
+            "title": "Moderator",
+            "page": 0,
+            "rights": dict(admin.DEFAULT_SELECTED_RIGHTS),
+        }
+        tok = admin._new_token(info)
+
+        # Verify all 3 pages of the 2x2 selector panel (4 rights/page = 12 total)
+        self.assertEqual(len(admin.RIGHT_PAGES), 3)
+        self.assertEqual(len(admin.ALL_RIGHT_KEYS), 12)
+
+        html_txt, kb = admin._select_rights_panel(tok, info).to_html_and_markup()
+        self.assertIn("1/3", html_txt)
+        self.assertIsNotNone(kb)
+        # 2 rows of rights (2x2) + Previous/Next row + Confirm/Cancel row = 4 rows
+        self.assertEqual(len(kb.inline_keyboard), 4)
+        self.assertEqual(kb.inline_keyboard[0][0].to_dict().get("style"), "danger")   # Change Info OFF
+        self.assertEqual(kb.inline_keyboard[0][1].to_dict().get("style"), "success")  # Delete Msgs ON
+        self.assertEqual(kb.inline_keyboard[1][0].to_dict().get("style"), "success")  # Invite Users ON
+        self.assertEqual(kb.inline_keyboard[1][1].to_dict().get("style"), "danger")   # Ban Users OFF
+        self.assertEqual(kb.inline_keyboard[2][0].to_dict().get("style"), "primary")  # Previous
+        self.assertEqual(kb.inline_keyboard[2][1].to_dict().get("style"), "primary")  # Next
+        self.assertEqual(kb.inline_keyboard[3][0].to_dict().get("style"), "success")  # Confirm
+        self.assertEqual(kb.inline_keyboard[3][1].to_dict().get("style"), "danger")   # Cancel
+
+        # Page 3/3 (Stories + Topics)
+        info["page"] = 2
+        p3_html, p3_kb = admin._select_rights_panel(tok, info).to_html_and_markup()
+        self.assertIn("3/3", p3_html)
+        self.assertEqual(p3_kb.inline_keyboard[0][0].callback_data, f"adm:tog:{tok}:can_manage_topics")
+
+        # Promoted & Demoted panels
+        prom_html, prom_kb = admin._promoted_panel(tok, info).to_html_and_markup()
+        self.assertIn("Moderator", prom_html)
+        self.assertEqual(prom_kb.inline_keyboard[0][0].callback_data, f"adm:edit:{tok}")
+        self.assertEqual(prom_kb.inline_keyboard[0][1].callback_data, f"adm:demote:{tok}")
+
+        dem_html, dem_kb = admin._demoted_panel(tok, info, 111, "Owner").to_html_and_markup()
+        self.assertIn("999", dem_html)
+        self.assertEqual(dem_kb.inline_keyboard[0][0].callback_data, f"adm:repromote:{tok}")
+
+        # Verify capping rights to bot capabilities
+        class _LimitedBot:
+            status = "administrator"
+            can_delete_messages = True
+            can_restrict_members = False
+            can_invite_users = True
+            can_pin_messages = False
+            can_change_info = False
+            can_manage_video_chats = False
+            can_promote_members = True
+            can_manage_topics = False
+            can_post_stories = False
+            can_edit_stories = False
+            can_delete_stories = False
+
+        capped = admin._cap_rights_to_bot(admin.FULL_PROMOTE_RIGHTS, _LimitedBot())
+        self.assertTrue(capped["can_delete_messages"])
+        self.assertFalse(capped["can_restrict_members"])
+        self.assertFalse(capped["can_manage_topics"])
+
+
+if __name__ == "__main__":
+    unittest.main()

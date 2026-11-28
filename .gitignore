@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.restart_state.json
+backup/
+backup_file.json
+data/logs_state.json
+data/sudoers.json
+models/*.onnx
+models/*.part
+.DS_Store

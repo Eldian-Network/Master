@@ -1,0 +1,159 @@
+"""Central configuration for the Group Defender Bot (PTB + Local MongoDB)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+MODELS_DIR = BASE_DIR / "models"
+
+
+def _int_set(env_name: str, default_ids: tuple[int, ...] = ()) -> set[int]:
+    raw = os.getenv(env_name, "")
+    ids = set(default_ids)
+    for part in raw.replace(",", " ").split():
+        part = part.strip()
+        if part.lstrip("-").isdigit():
+            ids.add(int(part))
+    return ids
+
+
+def _int_env(env_name: str, default: int = 0) -> int:
+    raw = os.getenv(env_name, "").strip()
+    if raw and raw.lstrip("-").isdigit():
+        return int(raw)
+    return default
+
+
+# ───────────────────────── BOT CREDENTIALS ─────────────────────────
+BOT_TOKEN: str = os.getenv("BOT_TOKEN", "").strip()
+BOT_NAME: str = os.getenv("BOT_NAME", "Nobara Kugisaki").strip()
+BOT_VERSION: str = os.getenv("BOT_VERSION", "3.0.0-PTB").strip()
+
+# ───────────────────────── LOCAL MONGODB ─────────────────────────
+MONGO_URI: str = os.getenv("MONGO_URI", "mongodb://localhost:27017").strip()
+MONGO_DB: str = os.getenv("MONGO_DB", "group_defender_bot").strip()
+OLD_NOBARA_DB: str = os.getenv("OLD_NOBARA_DB", "Nobara").strip()
+AUTO_MIGRATE_NOBARA: bool = os.getenv("AUTO_MIGRATE_NOBARA", "0") == "1"
+# Compatibility aliases for ported modules
+MONGODB_URI: str = MONGO_URI
+DATABASE_NAME: str = MONGO_DB
+
+# ───────────────────────── ROLES & IDS ─────────────────────────
+BOT_OWNER_ID: int = _int_env("BOT_OWNER_ID", 8373739674)
+OWNER_ID: int = BOT_OWNER_ID
+ANON_ADMIN_ID: int = 1087968824
+OWNERS: set[int] = _int_set("OWNERS", (BOT_OWNER_ID, 7392339658))
+DEVS: set[int] = _int_set("DEVS", (BOT_OWNER_ID, 7392339658))
+
+# ───────────────────────── MEDIA / UPLOADER / EFFECTS ─────────────────────────
+PRIVATE_MESSAGE_EFFECT_ID: str = os.getenv("PRIVATE_MESSAGE_EFFECT_ID", "5159385139981059251").strip()
+START_IMG_URL: str = os.getenv("START_IMG_URL", "https://files.catbox.moe/5zsvmu.jpg").strip()
+ALIVE_IMG_URL: str = os.getenv("ALIVE_IMG_URL", "https://files.catbox.moe/wte8ko.jpg").strip()
+WAIFU_API_BASE_URL: str = os.getenv("WAIFU_API_BASE_URL", "https://api.waifu.pics").strip()
+PASTEBIN_API: str = os.getenv("PASTEBIN_API", "").strip()
+IMGBB_API_KEY: str = os.getenv("IMGBB_API_KEY", "").strip()
+GLOBAL_USER_AGENT: str = os.getenv(
+    "GLOBAL_USER_AGENT",
+    "Mozilla/5.0 (compatible; NobaraDefenderBot/3.0; +https://github.com/Eldian-Network/Nobara)",
+).strip()
+
+# ───────────────────────── BACKUP / LOG CHANNEL ─────────────────────────
+LOG_CHANNEL: int = _int_env("LOG_CHANNEL", 0)
+BACKUP_FILE_JSON: str = os.getenv("BACKUP_FILE_JSON", str(BASE_DIR / "backup_file.json"))
+
+# ───────────────────────── LINKS & SUPPORT ─────────────────────────
+SUPPORT_CHAT: str = os.getenv("SUPPORT_CHAT", "@Eldian_Bot_Support").strip()
+SUPPORT_URL: str = os.getenv("SUPPORT_URL", "https://t.me/Eldian_Bot_Support").strip()
+OWNER_URL: str = os.getenv("OWNER_URL", f"tg://user?id={BOT_OWNER_ID}").strip()
+SOURCE_URL: str = os.getenv("SOURCE_URL", "https://github.com/").strip()
+FOOTER_TEXT: str = os.getenv("FOOTER_TEXT", "Powered by Guardian Defender Network").strip()
+
+# ───────────────────────── UI / RICH PANEL SWITCHES ─────────────────────────
+RICH_PANELS: bool = os.getenv("RICH_PANELS", "1") != "0"
+RICH_FANCY: bool = os.getenv("RICH_FANCY", "1") != "0"
+
+# ───────────────────────── HIGH-THROUGHPUT TUNING ─────────────────────────
+CONCURRENT_UPDATES: int = _int_env("CONCURRENT_UPDATES", 256)
+HTTP_POOL_SIZE: int = _int_env("HTTP_POOL_SIZE", 256)
+MONGO_MAX_POOL: int = _int_env("MONGO_MAX_POOL", 100)
+
+# ───────────────────────── PREMIUM EMOJI IDS ─────────────────────────
+HELP_EMOJI_IDS: list[str] = [
+    "5411508005248187931",
+    "5172834782823842584",
+    "5256143829672672750",
+    "5316553657087435063",
+    "5447410659077661506",
+    "5116414868357907335",
+]
+MAIN_ADD_EMOJI_ID: str = "5411508005248187931"
+MAIN_SUPPORT_EMOJI_ID: str = "5172834782823842584"
+MAIN_OWNER_EMOJI_ID: str = "5256143829672672750"
+MAIN_COMMANDS_EMOJI_ID: str = "5316553657087435063"
+MAIN_SOURCE_EMOJI_ID: str = "5447410659077661506"
+NAV_NEXT_EMOJI_ID: str = "5292226786229236118"
+NAV_PREV_EMOJI_ID: str = "5292226786229236118"
+NAV_CLOSE_EMOJI_ID: str = "5116414868357907335"
+NAV_BACK_EMOJI_ID: str = "5292226786229236118"
+
+UNMUTE_ICON: str = "5990298240438768155"
+ON_ICON: str = "5217890643321300022"
+
+MODULE_EMOJI: dict[str, str] = {
+    "log channel": "5992600330024521485",
+    "locks": "5393302369024882368",
+    "pin": "5409337058193847247",
+    "purge": "5992276017044001388",
+    "quotly": "5990170503816417348",
+    "fun": "5990239596955308193",
+    "wordseek": "5990246683651345859",
+    "request": "5992366082508198347",
+    "greeting": "5990171882500920057",
+    "admin": "5992129361090711368",
+    "afk": "5990251773187593445",
+    "moderation": "5992130701120507687",
+    "filter": "5258396243666681152",
+    "guardian": "5990075215671988340",
+    "clean command": "5990055153879748658",
+    "blocklist": "5992200640367956465",
+}
+
+# ───────────────────────── HANDLER GROUPS (STRICTLY DISJOINT) ─────────────────────────
+ANTIFLOOD_GROUP: int = -6
+FILTERS_GROUP: int = -4
+NIGHTMODE_GROUP: int = -3
+PANEL_GROUP: int = -2
+GLOBAL_ACTION_WATCHER_GROUP: int = 1
+GUARDIAN_GROUP: int = 3
+WORDFILTER_GROUP: int = 5
+DEFENDER_GROUP: int = 7
+LOCKS_GROUP: int = 10
+NSFW_GROUP: int = 41
+BACKUP_CHANNEL_GROUP: int = 45
+WELCOME_GROUP: int = 50
+ANNOUNCEMENTS_GROUP: int = 52
+LOGCHANNEL_POST_GROUP: int = 95
+LOGCHANNEL_FWD_GROUP: int = 96
+TRACKER_GROUP: int = 97
+LOGCHANNEL_EVENT_GROUP: int = 98
+CLEANCMD_GROUP: int = 99
+
+# ───────────────────────── WORD FILTER PATH ─────────────────────────
+UNAUTHORIZED_WORDS_FILE: Path = DATA_DIR / "unauthorized_words.json"
+
+
+# Namespace alias so modules doing `from config import config` also work seamlessly
+class _ConfigNamespace:
+    def __getattr__(self, name: str):
+        return globals()[name]
+
+
+config = _ConfigNamespace()
