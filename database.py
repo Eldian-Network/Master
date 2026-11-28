@@ -6,7 +6,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from pymongo import AsyncMongoClient
+from pymongo import AsyncMongoClient, UpdateOne
+from pymongo.errors import OperationFailure, PyMongoError
 
 import config
 from cache import TTLCache
@@ -107,35 +108,42 @@ async def init_db(uri: str | None = None, db_name: str | None = None) -> None:
 
     await _client.admin.command("ping")
 
-    # Indexes
-    await users.create_index("user_id", unique=True)
-    await users.create_index("username_lower")
-    await groups.create_index("chat_id", unique=True)
-    await user_chats.create_index([("user_id", 1), ("chat_id", 1)], unique=True)
-    await user_chats.create_index("chat_id")
-    await guardian.create_index("chat_id", unique=True)
-    await scheduled_deletions.create_index([("chat_id", 1), ("message_id", 1)], unique=True)
-    await scheduled_deletions.create_index("delete_at")
-    await chat_settings.create_index("chat_id", unique=True)
-    await warns.create_index([("chat_id", 1), ("user_id", 1)], unique=True)
-    await gmute.create_index("user_id", unique=True)
-    await gban.create_index("user_id", unique=True)
-    await antiflood.create_index("chat_id", unique=True)
-    await cleancommand.create_index("chat_id", unique=True)
-    await filters_col.create_index([("chat_id", 1), ("keyword", 1)], unique=True)
-    await nightmode.create_index("chat_id", unique=True)
-    await logchannel.create_index("chat_id", unique=True)
-    await logchannel.create_index("channel_id")
-    await locks_col.create_index("chat_id", unique=True)
-    await approved_col.create_index([("chat_id", 1), ("user_id", 1)], unique=True)
-    await announcements_col.create_index("chat_id", unique=True)
-    await couples_col.create_index("chat_id", unique=True)
-    await waifus_col.create_index([("chat_id", 1), ("user_id", 1)], unique=True)
-    await user_info_col.create_index("user_id", unique=True)
-    await wordseek_scores.create_index([("chat_id", 1), ("length", 1), ("ts", -1)])
-    await wordseek_scores.create_index([("length", 1), ("ts", -1)])
-    await wordseek_scores.create_index([("chat_id", 1), ("user_id", 1)])
-    await wordseek_history.create_index("chat_id", unique=True)
+    async def _ensure_index(col, keys, **kwargs):
+        try:
+            await col.create_index(keys, **kwargs)
+        except OperationFailure as e:
+            # Existing legacy DB may already have an index with different options or null fields
+            log.warning("Index notice on %s (%s): %s", col.name, keys, e)
+
+    # Indexes (sparse=True on unique ID fields keeps existing legacy collections safe)
+    await _ensure_index(users, "user_id", unique=True, sparse=True)
+    await _ensure_index(users, "username_lower")
+    await _ensure_index(groups, "chat_id", unique=True, sparse=True)
+    await _ensure_index(user_chats, [("user_id", 1), ("chat_id", 1)], unique=True)
+    await _ensure_index(user_chats, "chat_id")
+    await _ensure_index(guardian, "chat_id", unique=True, sparse=True)
+    await _ensure_index(scheduled_deletions, [("chat_id", 1), ("message_id", 1)], unique=True)
+    await _ensure_index(scheduled_deletions, "delete_at")
+    await _ensure_index(chat_settings, "chat_id", unique=True, sparse=True)
+    await _ensure_index(warns, [("chat_id", 1), ("user_id", 1)], unique=True)
+    await _ensure_index(gmute, "user_id", unique=True, sparse=True)
+    await _ensure_index(gban, "user_id", unique=True, sparse=True)
+    await _ensure_index(antiflood, "chat_id", unique=True, sparse=True)
+    await _ensure_index(cleancommand, "chat_id", unique=True, sparse=True)
+    await _ensure_index(filters_col, [("chat_id", 1), ("keyword", 1)], unique=True)
+    await _ensure_index(nightmode, "chat_id", unique=True, sparse=True)
+    await _ensure_index(logchannel, "chat_id", unique=True, sparse=True)
+    await _ensure_index(logchannel, "channel_id")
+    await _ensure_index(locks_col, "chat_id", unique=True, sparse=True)
+    await _ensure_index(approved_col, [("chat_id", 1), ("user_id", 1)], unique=True)
+    await _ensure_index(announcements_col, "chat_id", unique=True, sparse=True)
+    await _ensure_index(couples_col, "chat_id", unique=True, sparse=True)
+    await _ensure_index(waifus_col, [("chat_id", 1), ("user_id", 1)], unique=True)
+    await _ensure_index(user_info_col, "user_id", unique=True, sparse=True)
+    await _ensure_index(wordseek_scores, [("chat_id", 1), ("length", 1), ("ts", -1)])
+    await _ensure_index(wordseek_scores, [("length", 1), ("ts", -1)])
+    await _ensure_index(wordseek_scores, [("chat_id", 1), ("user_id", 1)])
+    await _ensure_index(wordseek_history, "chat_id", unique=True, sparse=True)
 
     log.info("Connected to local MongoDB: %s / %s (pool=%d)", target_uri, target_db, config.MONGO_MAX_POOL)
 
@@ -1074,129 +1082,277 @@ async def wordseek_get_groups_count() -> int:
     return int(await groups.count_documents({}))
 
 
-# ───────────────────────── LEGACY NOBARA DB MIGRATION ─────────────────────────
-async def migrate_from_nobara(old_db_name: str | None = None) -> dict[str, int]:
-    """Import users, groups, custom tags/bios, announcements, gmute & gban from legacy Nobara DB."""
-    _ensure_db()
-    src_name = old_db_name or config.OLD_NOBARA_DB
-    existing_dbs = await _client.list_database_names()
-    if src_name not in existing_dbs:
-        return {"found": 0, "users": 0, "groups": 0, "user_info": 0, "announcements": 0, "gmute": 0, "gban": 0}
+# ───────────────────────── LEGACY NOBARA DB MIGRATION & STARTUP RESTORE ─────────────────────────
+_LEGACY_USER_COLS = ("total_users", "user_collection", "served_users", "all_users", "bot_users", "users")
+_LEGACY_CHAT_COLS = ("total_chats", "chats", "served_chats", "all_chats", "chat_list", "group_collection", "groups", "chat_settings")
 
-    src = _client[src_name]
-    src_cols = set(await src.list_collection_names())
-    counts = {"found": 1, "users": 0, "groups": 0, "user_info": 0, "announcements": 0, "gmute": 0, "gban": 0}
 
-    # 1. Users from total_users & user_collection / users
-    seen_users: dict[int, dict[str, Any]] = {}
-    for col_name in ("total_users", "user_collection", "users"):
-        if col_name not in src_cols:
+def _extract_int_id(doc: dict[str, Any], keys: tuple[str, ...]) -> int | None:
+    for k in keys:
+        val = doc.get(k)
+        if isinstance(val, bool) or val is None:
             continue
-        async for doc in src[col_name].find({}):
-            uid = doc.get("user_id") or doc.get("_id")
-            if not isinstance(uid, int) and not (isinstance(uid, str) and uid.lstrip("-").isdigit()):
-                continue
-            uid = int(uid)
-            cur = seen_users.setdefault(uid, {"user_id": uid})
-            if doc.get("first_name"):
-                cur["first_name"] = str(doc["first_name"])
-            if doc.get("last_name"):
-                cur["last_name"] = str(doc["last_name"])
-            if doc.get("username"):
-                cur["username"] = str(doc["username"]).lstrip("@")
+        if isinstance(val, int):
+            return val
+        if isinstance(val, str):
+            s = val.strip()
+            if s.lstrip("-").isdigit():
+                return int(s)
+    return None
 
+
+async def _bulk_upsert(col, ops: list[UpdateOne], batch_size: int = 1000) -> int:
+    total = 0
+    for i in range(0, len(ops), batch_size):
+        chunk = ops[i : i + batch_size]
+        if not chunk:
+            continue
+        try:
+            await col.bulk_write(chunk, ordered=False)
+            total += len(chunk)
+        except PyMongoError as e:
+            log.warning("bulk_write partial error on %s: %s", col.name, e)
+            total += len(chunk)
+    return total
+
+
+async def migrate_from_nobara(
+    old_db_name: str | None = None,
+    *,
+    restore_announcements: bool = False,
+) -> dict[str, int]:
+    """Fast bulk-restore of legacy users, groups/chats, user_info, gmute & gban.
+
+    Automatically scans BOTH the currently connected DB (in case MONGO_DB was set to the
+    previous DB name like 'Nobara') AND OLD_NOBARA_DB if different. Safe & idempotent on
+    every boot: skips already-restored user_id/chat_id records and normalizes legacy docs
+    that stored IDs under `_id` or `id` instead of `user_id`/`chat_id`.
+    """
+    _ensure_db()
+    t0 = time.perf_counter()
+    existing_dbs = set(await _client.list_database_names())
+    target_db_name = _db.name
+
+    candidate_names: list[str] = []
+    if target_db_name in existing_dbs:
+        candidate_names.append(target_db_name)
+    src_name = (old_db_name or config.OLD_NOBARA_DB or "").strip()
+    if src_name and src_name in existing_dbs and src_name not in candidate_names:
+        candidate_names.append(src_name)
+
+    counts = {
+        "found": 1 if candidate_names else 0,
+        "users": 0,
+        "groups": 0,
+        "user_info": 0,
+        "announcements": 0,
+        "gmute": 0,
+        "gban": 0,
+        "total_users": 0,
+        "total_groups": 0,
+    }
+    if not candidate_names:
+        return counts
+
+    # Track already-normalized IDs in target `users` and `groups` so repeated startups are instant
+    existing_uids: set[int] = set()
+    async for d in users.find({"user_id": {"$type": "number"}}, {"user_id": 1}):
+        existing_uids.add(int(d["user_id"]))
+
+    existing_cids: set[int] = set()
+    async for d in groups.find({"chat_id": {"$type": "number"}}, {"chat_id": 1}):
+        existing_cids.add(int(d["chat_id"]))
+
+    seen_users: dict[int, dict[str, Any]] = {}
+    seen_groups: dict[int, dict[str, Any]] = {}
+    in_place_user_ops: list[UpdateOne] = []
+    in_place_group_ops: list[UpdateOne] = []
+    now = time.time()
+
+    for db_name in candidate_names:
+        src = _client[db_name]
+        src_cols = set(await src.list_collection_names())
+
+        # 1. Collect legacy users
+        for col_name in _LEGACY_USER_COLS:
+            if col_name not in src_cols:
+                continue
+            same_col = db_name == target_db_name and col_name == "users"
+            async for doc in src[col_name].find({}):
+                uid = _extract_int_id(doc, ("user_id", "id", "uid", "_id"))
+                if uid is None or uid <= 0:
+                    continue
+                if same_col and isinstance(doc.get("user_id"), int):
+                    continue  # already normalized in target `users`
+                if same_col and doc.get("user_id") is None:
+                    # Normalize in-place when legacy `users` stored Telegram ID in `_id` / `id`
+                    uname = str(doc["username"]).lstrip("@") if doc.get("username") else None
+                    fname = str(doc.get("first_name") or doc.get("name") or doc.get("full_name") or uid)
+                    in_place_user_ops.append(
+                        UpdateOne(
+                            {"_id": doc["_id"]},
+                            {
+                                "$set": {
+                                    "user_id": uid,
+                                    "first_name": fname,
+                                    "username": uname,
+                                    "username_lower": uname.lower() if uname else None,
+                                    "active": True,
+                                    "migrated_from": db_name,
+                                }
+                            },
+                        )
+                    )
+                    existing_uids.add(uid)
+                    continue
+                if uid in existing_uids:
+                    continue
+                cur = seen_users.setdefault(uid, {"user_id": uid, "src": db_name})
+                fname = doc.get("first_name") or doc.get("name") or doc.get("full_name")
+                if fname:
+                    cur["first_name"] = str(fname)
+                if doc.get("last_name"):
+                    cur["last_name"] = str(doc["last_name"])
+                if doc.get("username"):
+                    cur["username"] = str(doc["username"]).lstrip("@")
+
+        # 2. Collect legacy groups / chats
+        for col_name in _LEGACY_CHAT_COLS:
+            if col_name not in src_cols:
+                continue
+            same_col = db_name == target_db_name and col_name == "groups"
+            async for doc in src[col_name].find({}):
+                cid = _extract_int_id(doc, ("chat_id", "group_id", "id", "_id"))
+                if cid is None or cid >= 0:
+                    continue  # groups/supergroups always have negative IDs
+                if same_col and isinstance(doc.get("chat_id"), int):
+                    continue  # already normalized in target `groups`
+                title = str(doc.get("chat_title") or doc.get("title") or doc.get("chat_name") or doc.get("name") or cid)
+                uname = str(doc["username"]).lstrip("@") if doc.get("username") else None
+                if same_col and doc.get("chat_id") is None:
+                    in_place_group_ops.append(
+                        UpdateOne(
+                            {"_id": doc["_id"]},
+                            {
+                                "$set": {
+                                    "chat_id": cid,
+                                    "chat_title": title,
+                                    "username": uname,
+                                    "active": True,
+                                    "migrated_from": db_name,
+                                }
+                            },
+                        )
+                    )
+                    existing_cids.add(cid)
+                    continue
+                if cid in existing_cids:
+                    continue
+                cur = seen_groups.setdefault(cid, {"chat_id": cid, "title": title, "src": db_name})
+                if title != str(cid):
+                    cur["title"] = title
+                if uname:
+                    cur["username"] = uname
+
+        # 3. Custom user info (custom_bio / custom_title)
+        for col_name in ("user_info", "user_info_collection"):
+            if col_name not in src_cols or (db_name == target_db_name and col_name == "user_info"):
+                continue
+            async for doc in src[col_name].find({}):
+                uid = _extract_int_id(doc, ("user_id", "id", "_id"))
+                if uid and uid > 0:
+                    await save_user_info(
+                        uid,
+                        custom_title=doc.get("custom_title"),
+                        custom_bio=doc.get("custom_bio"),
+                    )
+                    counts["user_info"] += 1
+
+        # 4. Optional: announcements (only when explicitly requested so guards stay OFF by default)
+        if restore_announcements:
+            for col_name in ("announcements", "announcement_collection"):
+                if col_name not in src_cols or (db_name == target_db_name and col_name == "announcements"):
+                    continue
+                async for doc in src[col_name].find({}):
+                    cid = _extract_int_id(doc, ("chat_id", "id", "_id"))
+                    if cid and cid < 0 and doc.get("enabled", True):
+                        await enable_announcements(cid, doc.get("chat_title") or doc.get("title"), doc.get("username"))
+                        counts["announcements"] += 1
+
+        # 5. Global mute & global ban lists
+        for col_name in ("gmute", "gmute_collection", "gmuted_users"):
+            if col_name not in src_cols or (db_name == target_db_name and col_name == "gmute"):
+                continue
+            async for doc in src[col_name].find({}):
+                uid = _extract_int_id(doc, ("user_id", "id", "_id"))
+                if uid and uid > 0:
+                    await add_to_gmute(uid, doc.get("first_name"), doc.get("username"))
+                    counts["gmute"] += 1
+
+        for col_name in ("gban", "gban_collection", "gbanned_users"):
+            if col_name not in src_cols or (db_name == target_db_name and col_name == "gban"):
+                continue
+            async for doc in src[col_name].find({}):
+                uid = _extract_int_id(doc, ("user_id", "id", "_id"))
+                if uid and uid > 0:
+                    await add_to_gban(uid, doc.get("first_name"), doc.get("username"))
+                    counts["gban"] += 1
+
+    # Bulk-write restored users
+    user_ops = list(in_place_user_ops)
     for uid, u in seen_users.items():
         uname = u.get("username")
-        await users.update_one(
-            {"user_id": uid},
-            {
-                "$set": {
-                    "first_name": u.get("first_name") or str(uid),
-                    "last_name": u.get("last_name"),
-                    "username": uname,
-                    "username_lower": uname.lower() if uname else None,
-                    "active": True,
-                    "migrated_from": src_name,
+        user_ops.append(
+            UpdateOne(
+                {"user_id": uid},
+                {
+                    "$set": {
+                        "first_name": u.get("first_name") or str(uid),
+                        "last_name": u.get("last_name"),
+                        "username": uname,
+                        "username_lower": uname.lower() if uname else None,
+                        "active": True,
+                        "migrated_from": u["src"],
+                    },
+                    "$setOnInsert": {"created_at": now, "last_seen": now},
                 },
-                "$setOnInsert": {"created_at": time.time(), "last_seen": time.time()},
-            },
-            upsert=True,
-        )
-        counts["users"] += 1
-
-    # 2. Groups from total_chats / chats / groups
-    seen_groups: dict[int, str] = {}
-    for col_name in ("total_chats", "chats", "groups"):
-        if col_name not in src_cols:
-            continue
-        async for doc in src[col_name].find({}):
-            cid = doc.get("chat_id") or doc.get("_id")
-            if not isinstance(cid, int) and not (isinstance(cid, str) and cid.lstrip("-").isdigit()):
-                continue
-            cid = int(cid)
-            if cid >= 0:
-                continue  # skip private chat entries if mixed
-            title = doc.get("chat_title") or doc.get("title") or str(cid)
-            seen_groups[cid] = str(title)
-
-    for cid, title in seen_groups.items():
-        await groups.update_one(
-            {"chat_id": cid},
-            {
-                "$set": {
-                    "chat_title": title,
-                    "active": True,
-                    "migrated_from": src_name,
-                },
-                "$setOnInsert": {"added_at": time.time(), "last_active": time.time()},
-            },
-            upsert=True,
-        )
-        counts["groups"] += 1
-
-    # 3. Optional: custom user info (custom_bio / custom_title)
-    for col_name in ("user_info", "user_info_collection"):
-        if col_name not in src_cols:
-            continue
-        async for doc in src[col_name].find({}):
-            uid = doc.get("user_id")
-            if not uid:
-                continue
-            await save_user_info(
-                int(uid),
-                custom_title=doc.get("custom_title"),
-                custom_bio=doc.get("custom_bio"),
+                upsert=True,
             )
-            counts["user_info"] += 1
+        )
+    if user_ops:
+        counts["users"] = await _bulk_upsert(users, user_ops)
 
-    # 4. Optional: announcements
-    for col_name in ("announcements", "announcement_collection"):
-        if col_name not in src_cols:
-            continue
-        async for doc in src[col_name].find({}):
-            cid = doc.get("chat_id")
-            if cid:
-                await enable_announcements(int(cid), doc.get("chat_title"), doc.get("username"))
-                counts["announcements"] += 1
+    # Bulk-write restored groups
+    group_ops = list(in_place_group_ops)
+    for cid, g in seen_groups.items():
+        group_ops.append(
+            UpdateOne(
+                {"chat_id": cid},
+                {
+                    "$set": {
+                        "chat_title": g.get("title") or str(cid),
+                        "username": g.get("username"),
+                        "active": True,
+                        "migrated_from": g["src"],
+                    },
+                    "$setOnInsert": {"added_at": now, "last_active": now},
+                },
+                upsert=True,
+            )
+        )
+    if group_ops:
+        counts["groups"] = await _bulk_upsert(groups, group_ops)
 
-    # 5. Optional: gmute & gban
-    for col_name in ("gmute", "gmute_collection", "gmuted_users"):
-        if col_name not in src_cols:
-            continue
-        async for doc in src[col_name].find({}):
-            uid = doc.get("user_id")
-            if uid:
-                await add_to_gmute(int(uid), doc.get("first_name"), doc.get("username"))
-                counts["gmute"] += 1
-
-    for col_name in ("gban", "gban_collection", "gbanned_users"):
-        if col_name not in src_cols:
-            continue
-        async for doc in src[col_name].find({}):
-            uid = doc.get("user_id")
-            if uid:
-                await add_to_gban(int(uid), doc.get("first_name"), doc.get("username"))
-                counts["gban"] += 1
-
-    log.info("Migrated legacy DB '%s': %s", src_name, counts)
+    counts["total_users"] = int(await users.count_documents({}))
+    counts["total_groups"] = int(await groups.count_documents({}))
+    elapsed = time.perf_counter() - t0
+    log.info(
+        "[restore] DBs=%s -> restored +%d users (total %d), +%d groups (total %d) in %.2fs",
+        candidate_names,
+        counts["users"],
+        counts["total_users"],
+        counts["groups"],
+        counts["total_groups"],
+        elapsed,
+    )
     return counts

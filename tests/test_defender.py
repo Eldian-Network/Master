@@ -380,6 +380,13 @@ class TestModulePureLogic(unittest.TestCase):
         self.assertIsNone(san.inline_keyboard[0][0].url)
         self.assertEqual(san.inline_keyboard[0][0].callback_data, "ui:owner")
 
+        # Auto-restore legacy DB defaults ON even if an older .env had AUTO_MIGRATE_NOBARA=0
+        import database as dbase
+        self.assertTrue(config.AUTO_RESTORE_LEGACY)
+        self.assertEqual(dbase._extract_int_id({"_id": 12345}, ("user_id", "id", "_id")), 12345)
+        self.assertEqual(dbase._extract_int_id({"chat_id": "-100999"}, ("chat_id", "_id")), -100999)
+        self.assertIsNone(dbase._extract_int_id({"_id": "not-a-number"}, ("user_id", "_id")))
+
 
 class TestResilienceAsync(unittest.IsolatedAsyncioTestCase):
     async def test_rate_limiter_retries_floodwait_and_sheds_overload(self):

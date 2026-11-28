@@ -84,12 +84,12 @@ async def _track_users_and_groups(update: Update, ctx: ContextTypes.DEFAULT_TYPE
 
 async def _post_init(app: Application) -> None:
     await dbase.init_db()
-    if config.AUTO_MIGRATE_NOBARA:
+    if config.AUTO_RESTORE_LEGACY:
         try:
             res = await dbase.migrate_from_nobara(config.OLD_NOBARA_DB)
-            log.info("Auto-migrate Nobara result: %s", res)
+            log.info("Startup DB restore result: %s", res)
         except Exception as e:
-            log.warning("Auto-migrate Nobara failed: %s", e)
+            log.warning("Startup DB restore failed: %s", e)
 
     me = await app.bot.get_me()
     app.bot_data["me"] = me

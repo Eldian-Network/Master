@@ -41,7 +41,8 @@ BOT_VERSION: str = os.getenv("BOT_VERSION", "3.0.0-PTB").strip()
 MONGO_URI: str = (os.getenv("MONGODB_URI") or os.getenv("MONGO_URI") or "mongodb://localhost:27017").strip()
 MONGO_DB: str = os.getenv("MONGO_DB", "group_defender_bot").strip()
 OLD_NOBARA_DB: str = os.getenv("OLD_NOBARA_DB", "Nobara").strip()
-AUTO_MIGRATE_NOBARA: bool = os.getenv("AUTO_MIGRATE_NOBARA", "0") == "1"
+AUTO_MIGRATE_NOBARA: bool = os.getenv("AUTO_MIGRATE_NOBARA", "1") != "0"
+AUTO_RESTORE_LEGACY: bool = os.getenv("DISABLE_LEGACY_RESTORE", "0") != "1"
 # Compatibility aliases for ported modules
 MONGODB_URI: str = MONGO_URI
 DATABASE_NAME: str = MONGO_DB
