@@ -33,7 +33,8 @@ for _n, _f in zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "𝑨𝑩𝑪𝑫𝑬𝑭𝑮�
 _FANCY_TRANS = str.maketrans(_FANCY_MAP)
 
 _HTML_TOKEN_RE = re.compile(
-    r"(<code\b[^>]*>.*?</code>"
+    r"(<tg-emoji\b[^>]*>.*?</tg-emoji>"
+    r"|<code\b[^>]*>.*?</code>"
     r"|<pre\b[^>]*>.*?</pre>"
     r"|<[^>]+>"
     r"|&[a-zA-Z0-9#]+;"
@@ -42,6 +43,21 @@ _HTML_TOKEN_RE = re.compile(
     r"|@[A-Za-z0-9_]{3,})",
     re.DOTALL | re.IGNORECASE,
 )
+
+# Longest-first regex for the configured premium custom emojis (handles VS16 variants like ⭐️ / ❤️ / ✉️)
+_PREMIUM_EMOJI_RE = re.compile(
+    "|".join(re.escape(k) for k in sorted(config.PREMIUM_EMOJIS.keys(), key=len, reverse=True))
+)
+
+
+def upgrade_premium_emojis_html(text: str) -> str:
+    """Replace standard emojis present in config.PREMIUM_EMOJIS with <tg-emoji> tags."""
+    if not text:
+        return text
+    return _PREMIUM_EMOJI_RE.sub(
+        lambda m: f'<tg-emoji emoji-id="{config.PREMIUM_EMOJIS[m.group(0)]}">{m.group(0)}</tg-emoji>',
+        text,
+    )
 
 
 def F(text: Any) -> str:
@@ -53,11 +69,8 @@ def F(text: Any) -> str:
 
 
 def T(template: str, **kwargs: Any) -> str:
-    """HTML-safe bold-italic formatter preserving tags, entities, code blocks, URLs, and @mentions."""
+    """HTML-safe bold-italic formatter + automatic premium emoji upgrade, preserving tags/code/URLs/@mentions."""
     text = template.format(**kwargs) if kwargs else str(template)
-    if not config.RICH_FANCY:
-        return text
-
     parts = _HTML_TOKEN_RE.split(text)
     out: list[str] = []
     for idx, part in enumerate(parts):
@@ -66,7 +79,8 @@ def T(template: str, **kwargs: Any) -> str:
         if idx % 2 == 1:
             out.append(part)
         else:
-            out.append(part.translate(_FANCY_TRANS))
+            transformed = part.translate(_FANCY_TRANS) if config.RICH_FANCY else part
+            out.append(upgrade_premium_emojis_html(transformed))
     return "".join(out)
 
 
@@ -712,6 +726,11 @@ def rights_of(member) -> dict[str, bool]:
         "promote_members": is_owner or (is_admin and bool(getattr(member, "can_promote_members", False))),
         "manage_video_chats": is_owner or (is_admin and bool(getattr(member, "can_manage_video_chats", False))),
     }
+
+
+def member_has(member, right: str) -> bool:
+    """Return True if member is owner or an admin possessing `right`."""
+    return bool(rights_of(member).get(right, False))
 
 
 async def require_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE, right: str | None = None) -> bool:

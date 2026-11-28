@@ -42,6 +42,8 @@ waifus_col = None
 user_info_col = None
 wordseek_scores = None
 wordseek_history = None
+join_request_settings = None
+join_verified_users = None
 
 # Hot-path read caches (invalidated immediately on writes) -> dramatically cuts DB load at 100k msg/min
 _CFG_CACHE = TTLCache(maxsize=10000, ttl=30.0)
@@ -67,7 +69,7 @@ async def init_db(uri: str | None = None, db_name: str | None = None) -> None:
     global antiflood, cleancommand, filters_col, nightmode, logchannel
     global locks_col, approved_col, system_meta
     global announcements_col, couples_col, waifus_col, user_info_col
-    global wordseek_scores, wordseek_history
+    global wordseek_scores, wordseek_history, join_request_settings, join_verified_users
 
     target_uri = uri or config.MONGO_URI
     target_db = db_name or config.MONGO_DB
@@ -105,6 +107,8 @@ async def init_db(uri: str | None = None, db_name: str | None = None) -> None:
     user_info_col = _db["user_info"]
     wordseek_scores = _db["wordseek_scores"]
     wordseek_history = _db["wordseek_history"]
+    join_request_settings = _db["join_request_settings"]
+    join_verified_users = _db["join_verified_users"]
 
     await _client.admin.command("ping")
 
@@ -147,6 +151,8 @@ async def init_db(uri: str | None = None, db_name: str | None = None) -> None:
     await _ensure_index(wordseek_scores, [("length", 1), ("ts", -1)])
     await _ensure_index(wordseek_scores, [("chat_id", 1), ("user_id", 1)])
     await _ensure_index(wordseek_history, "chat_id", unique=True, sparse=True)
+    await _ensure_index(join_request_settings, "chat_id", unique=True, sparse=True)
+    await _ensure_index(join_verified_users, "user_id", unique=True, sparse=True)
 
     log.info("Connected to local MongoDB: %s / %s (pool=%d)", target_uri, target_db, config.MONGO_MAX_POOL)
 
@@ -1083,6 +1089,37 @@ async def wordseek_get_users_count() -> int:
 async def wordseek_get_groups_count() -> int:
     _ensure_db()
     return int(await groups.count_documents({}))
+
+
+# ───────────────────────── JOIN REQUEST & DM VERIFICATION ─────────────────────────
+async def join_request_get(chat_id: int) -> bool:
+    _ensure_db()
+    doc = await join_request_settings.find_one({"chat_id": int(chat_id)}, {"enabled": 1})
+    return bool(doc and doc.get("enabled"))
+
+
+async def join_request_set(chat_id: int, enabled: bool) -> None:
+    _ensure_db()
+    await join_request_settings.update_one(
+        {"chat_id": int(chat_id)},
+        {"$set": {"enabled": bool(enabled), "updated_at": time.time()}},
+        upsert=True,
+    )
+
+
+async def join_verified_check(user_id: int) -> bool:
+    _ensure_db()
+    doc = await join_verified_users.find_one({"user_id": int(user_id)}, {"_id": 1})
+    return doc is not None
+
+
+async def join_verified_mark(user_id: int) -> None:
+    _ensure_db()
+    await join_verified_users.update_one(
+        {"user_id": int(user_id)},
+        {"$set": {"user_id": int(user_id), "ts": time.time()}},
+        upsert=True,
+    )
 
 
 # ───────────────────────── LEGACY NOBARA DB MIGRATION & STARTUP RESTORE ─────────────────────────

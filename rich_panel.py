@@ -35,12 +35,16 @@ _fails: int = 0
 _MAX_FAILS: int = 3
 _rich_icons_ok: bool = True
 _rich_footer_ok: bool = True
+_rich_custom_emoji_ok: bool = True
 _DIVIDER_LINE: str = "━━━━━━━━━━━━━━━━━━━━"
 
 _CODE_RE = re.compile(r"<(?:code|pre)\b[^>]*>(.*?)</(?:code|pre)>", re.DOTALL | re.IGNORECASE)
-_TG_EMOJI_RE = re.compile(r'<tg-emoji\s+emoji-id="[^"]+">(.*?)</tg-emoji>', re.DOTALL | re.IGNORECASE)
+_TG_EMOJI_RE = re.compile(r'<tg-emoji\s+emoji-id=["\']([^"\']+)["\']>(.*?)</tg-emoji>', re.DOTALL | re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-_PRESERVE_TOKEN_RE = re.compile(r"(\x00CODE\d+\x00|https?://\S+|tg://\S+|@[A-Za-z0-9_]{3,})")
+_PRESERVE_TOKEN_RE = re.compile(r"(\x00(?:CODE|CE)\d+\x00|https?://\S+|tg://\S+|@[A-Za-z0-9_]{3,})")
+_PREMIUM_EMOJI_RE = re.compile(
+    "|".join(re.escape(k) for k in sorted(config.PREMIUM_EMOJIS.keys(), key=len, reverse=True))
+)
 
 
 def rich_api_enabled() -> bool:
@@ -48,25 +52,34 @@ def rich_api_enabled() -> bool:
 
 
 def reset_rich_failures() -> None:
-    global _fails, _rich_icons_ok, _rich_footer_ok
+    global _fails, _rich_icons_ok, _rich_footer_ok, _rich_custom_emoji_ok
     _fails = 0
     _rich_icons_ok = True
     _rich_footer_ok = True
+    _rich_custom_emoji_ok = True
 
 
-def _html_to_rich_text(text: str, *, fancy: bool = True) -> str:
-    """Convert HTML-formatted panel prose into clean rich_message paragraph text.
-
-    - Preserves `<tg-emoji>` fallback emoji
-    - Strips HTML tags (`<b>`, `<i>`, `<a href=...>`, `<blockquote>`, etc.)
-    - Unescapes HTML entities (`&amp;`, `&lt;`, `&gt;`)
-    - Applies bold-italic font `F(...)` to prose while keeping `<code>` contents,
-      URLs, and `@mentions` readable in plain ASCII (unless `fancy=False`).
-    """
+def _html_to_rich_text(
+    text: str,
+    *,
+    fancy: bool = True,
+    use_custom_emojis: bool = True,
+    prefix_emoji_id: str | None = None,
+    prefix_fallback: str = "",
+) -> str | list[Any]:
+    """Convert HTML-formatted panel prose into Bot API 10.x `InputRichText` (str or list with custom_emoji)."""
     raw = str(text or "")
-    # 1. Keep fallback emoji from <tg-emoji>
-    raw = _TG_EMOJI_RE.sub(r"\1", raw)
-    # 2. Stash <code> / <pre> inner text so it stays un-fancified
+    ce_stash: list[tuple[str, str]] = []
+
+    def _stash_tg_emoji(m: re.Match) -> str:
+        eid, fb = m.group(1).strip(), _html.unescape(_HTML_TAG_RE.sub("", m.group(2))) or "✨"
+        idx = len(ce_stash)
+        ce_stash.append((eid, fb))
+        return f"\x00CE{idx}\x00"
+
+    raw = _TG_EMOJI_RE.sub(_stash_tg_emoji, raw)
+
+    # Stash <code> / <pre> inner text so it stays un-fancified
     code_stash: list[str] = []
 
     def _stash_code(m: re.Match) -> str:
@@ -76,8 +89,18 @@ def _html_to_rich_text(text: str, *, fancy: bool = True) -> str:
         return f"\x00CODE{idx}\x00"
 
     raw = _CODE_RE.sub(_stash_code, raw)
-    # 3. Strip remaining HTML tags and unescape entities
+
+    # Strip remaining HTML tags and unescape entities
     plain = _html.unescape(_HTML_TAG_RE.sub("", raw))
+
+    # Upgrade any remaining standard emojis from config.PREMIUM_EMOJIS into custom emoji tokens
+    def _stash_std_emoji(m: re.Match) -> str:
+        em = m.group(0)
+        idx = len(ce_stash)
+        ce_stash.append((config.PREMIUM_EMOJIS[em], em))
+        return f"\x00CE{idx}\x00"
+
+    plain = _PREMIUM_EMOJI_RE.sub(_stash_std_emoji, plain)
 
     if fancy and config.RICH_FANCY:
         parts = _PRESERVE_TOKEN_RE.split(plain)
@@ -91,10 +114,53 @@ def _html_to_rich_text(text: str, *, fancy: bool = True) -> str:
                 out.append(F(part))
         plain = "".join(out)
 
-    # 4. Restore stashed code spans
+    # Restore code spans
     for idx, val in enumerate(code_stash):
         plain = plain.replace(f"\x00CODE{idx}\x00", val)
-    return plain.strip()
+    plain = plain.strip()
+
+    # Prepend optional QuoteBlock custom emoji
+    if prefix_emoji_id:
+        idx = len(ce_stash)
+        ce_stash.append((str(prefix_emoji_id), prefix_fallback or "✨"))
+        plain = f"\x00CE{idx}\x00 " + plain
+    elif prefix_fallback:
+        if prefix_fallback in config.PREMIUM_EMOJIS:
+            idx = len(ce_stash)
+            ce_stash.append((config.PREMIUM_EMOJIS[prefix_fallback], prefix_fallback))
+            plain = f"\x00CE{idx}\x00 " + plain
+        else:
+            plain = f"{prefix_fallback} " + plain
+
+    if not use_custom_emojis or not ce_stash:
+        for idx, (_eid, fb) in enumerate(ce_stash):
+            plain = plain.replace(f"\x00CE{idx}\x00", fb)
+        return plain
+
+    # Split into Bot API 10.x InputRichText list with native `custom_emoji` objects
+    segments: list[Any] = []
+    ce_token_re = re.compile(r"\x00CE(\d+)\x00")
+    pos = 0
+    for m in ce_token_re.finditer(plain):
+        if m.start() > pos:
+            segments.append(plain[pos : m.start()])
+        eid, fb = ce_stash[int(m.group(1))]
+        segments.append(
+            {
+                "type": "custom_emoji",
+                "custom_emoji_id": eid,
+                "alternative_text": fb,
+            }
+        )
+        pos = m.end()
+    if pos < len(plain):
+        segments.append(plain[pos:])
+
+    if not segments:
+        return ""
+    if len(segments) == 1 and isinstance(segments[0], str):
+        return segments[0]
+    return segments
 
 
 # ───────────────────────── BLOCK DEFINITIONS ─────────────────────────
@@ -188,17 +254,24 @@ class RichPanel:
         *,
         include_icons: bool | None = None,
         include_footer: bool | None = None,
+        include_custom_emojis: bool | None = None,
         drop_tg_user_urls: bool = True,
     ) -> dict[str, Any]:
         """Serialize to native Bot API 10.x `rich_message` JSON schema."""
         use_icons = _rich_icons_ok if include_icons is None else include_icons
         use_footer = _rich_footer_ok if include_footer is None else include_footer
+        use_ce = _rich_custom_emoji_ok if include_custom_emojis is None else include_custom_emojis
         rich_blocks: list[dict[str, Any]] = []
 
         for blk in self.blocks:
             if isinstance(blk, QuoteBlock):
-                prefix = f"{blk.fallback_emoji} " if blk.fallback_emoji else ""
-                txt = _html_to_rich_text(prefix + blk.text, fancy=blk.fancy)
+                txt = _html_to_rich_text(
+                    blk.text,
+                    fancy=blk.fancy,
+                    use_custom_emojis=use_ce,
+                    prefix_emoji_id=blk.emoji_id,
+                    prefix_fallback=blk.fallback_emoji,
+                )
                 if txt:
                     rich_blocks.append(
                         {
@@ -207,7 +280,7 @@ class RichPanel:
                         }
                     )
             elif isinstance(blk, ExpandableQuoteBlock):
-                txt = _html_to_rich_text(blk.text, fancy=blk.fancy)
+                txt = _html_to_rich_text(blk.text, fancy=blk.fancy, use_custom_emojis=use_ce)
                 if txt:
                     rich_blocks.append(
                         {
@@ -216,7 +289,7 @@ class RichPanel:
                         }
                     )
             elif isinstance(blk, ParagraphBlock):
-                txt = _html_to_rich_text(blk.text, fancy=blk.fancy)
+                txt = _html_to_rich_text(blk.text, fancy=blk.fancy, use_custom_emojis=use_ce)
                 if txt:
                     rich_blocks.append({"type": "paragraph", "text": txt})
             elif isinstance(blk, DividerBlock):
@@ -230,7 +303,8 @@ class RichPanel:
                 if btns:
                     rich_blocks.append({"type": "buttons", "buttons": btns})
             elif isinstance(blk, FooterBlock):
-                txt = _html_to_rich_text(blk.text, fancy=blk.fancy)
+                # Keep footer text plain str (some Bot API servers require footer.text to be str)
+                txt = _html_to_rich_text(blk.text, fancy=blk.fancy, use_custom_emojis=False)
                 if txt:
                     if use_footer:
                         rich_blocks.append({"type": "footer", "text": txt})
@@ -411,12 +485,13 @@ async def _try_send_rich_api(
     reply_to: int | None = None,
 ):
     """Send native Bot API 10.x Rich Message (`send_rich_message`) with adaptive capability fallback."""
-    global _fails, _rich_icons_ok, _rich_footer_ok
+    global _fails, _rich_icons_ok, _rich_footer_ok, _rich_custom_emoji_ok
     if not rich_api_enabled():
         return None
 
     use_icons = _rich_icons_ok
     use_footer = _rich_footer_ok
+    use_ce = _rich_custom_emoji_ok
     eff = private_effect_kwargs(chat_id)
     reply_param = (
         {"message_id": reply_to, "allow_sending_without_reply": True}
@@ -424,12 +499,13 @@ async def _try_send_rich_api(
         else None
     )
 
-    for _attempt in range(4):
+    for _attempt in range(5):
         kw: dict[str, Any] = {
             "chat_id": chat_id,
             "rich_message": panel.to_rich_payload(
                 include_icons=use_icons,
                 include_footer=use_footer,
+                include_custom_emojis=use_ce,
             ),
             **eff,
         }
@@ -441,7 +517,6 @@ async def _try_send_rich_api(
             return _to_message(raw, ctx.bot)
         except BadRequest as e:
             err = str(e).lower()
-            # Recoverable optional-feature rejections — adapt and stay on native Rich Messages!
             if "effect" in err and eff:
                 eff = {}
                 continue
@@ -453,15 +528,18 @@ async def _try_send_rich_api(
                 _rich_footer_ok = False
                 log.info("Rich message footer block unsupported — rendering footer as paragraph")
                 continue
+            if "custom_emoji" in err and use_ce:
+                use_ce = False
+                _rich_custom_emoji_ok = False
+                log.info("Rich message custom_emoji unsupported — retrying with fallback emojis")
+                continue
             if any(k in err for k in ("icon_custom_emoji", "emoji", "button")) and use_icons:
                 use_icons = False
                 _rich_icons_ok = False
                 log.info("Rich message button custom emojis unsupported — retrying native rich buttons")
                 continue
-            # Chat-level permission / target errors shouldn't disable rich panels globally
             if any(k in err for k in ("not enough rights", "chat not found", "user is deactivated", "have no rights")):
                 raise
-            # Unsupported method / schema -> fall back to HTML
             _fails += 1
             log.warning("send_rich_message failed (%s) [%d/%d] — falling back to HTML panel", e, _fails, _MAX_FAILS)
             return None
@@ -479,20 +557,22 @@ async def _try_edit_rich_api(
     panel: RichPanel,
 ) -> bool:
     """Edit an existing message into a native Bot API 10.x Rich Message."""
-    global _rich_icons_ok, _rich_footer_ok
+    global _rich_icons_ok, _rich_footer_ok, _rich_custom_emoji_ok
     if not rich_api_enabled():
         return False
 
     use_icons = _rich_icons_ok
     use_footer = _rich_footer_ok
+    use_ce = _rich_custom_emoji_ok
 
-    for _attempt in range(3):
+    for _attempt in range(4):
         kw: dict[str, Any] = {
             "chat_id": chat_id,
             "message_id": message_id,
             "rich_message": panel.to_rich_payload(
                 include_icons=use_icons,
                 include_footer=use_footer,
+                include_custom_emojis=use_ce,
             ),
         }
         try:
@@ -505,6 +585,10 @@ async def _try_edit_rich_api(
             if "footer" in err and use_footer:
                 use_footer = False
                 _rich_footer_ok = False
+                continue
+            if "custom_emoji" in err and use_ce:
+                use_ce = False
+                _rich_custom_emoji_ok = False
                 continue
             if any(k in err for k in ("icon_custom_emoji", "emoji", "button")) and use_icons:
                 use_icons = False

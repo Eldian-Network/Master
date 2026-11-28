@@ -42,6 +42,7 @@ from modules import (
     nsfw,
     panels,
     purge,
+    request as request_mod,
     roleassign,
     snipe,
     startlogs,
@@ -79,20 +80,35 @@ class TestFontAndRichPanel(unittest.TestCase):
         self.assertNotIn("block_quotation", rich_types)
         self.assertNotIn("expandable_block_quotation", rich_types)
         first_quote_txt = payload["blocks"][0]["blocks"][0]["text"]
-        self.assertNotIn("<b>", first_quote_txt)
-        self.assertNotIn("<tg-emoji", first_quote_txt)
+        if isinstance(first_quote_txt, list):
+            joined_txt = "".join(s for s in first_quote_txt if isinstance(s, str))
+            self.assertTrue(any(isinstance(s, dict) and s.get("type") == "custom_emoji" for s in first_quote_txt))
+        else:
+            joined_txt = first_quote_txt
+        self.assertNotIn("<b>", joined_txt)
+        self.assertNotIn("<tg-emoji", joined_txt)
 
-        # Group /start & /help panel matches exact Sᴛᴀʀᴛ ɪɴ ᴘᴍ deep-link format
+        # Group /start & /help panel matches exact Sᴛᴀʀᴛ ɪɴ ᴘᴍ deep-link format with native custom_emoji
         from types import SimpleNamespace
         fake_ctx = SimpleNamespace(application=SimpleNamespace(bot_data={"me": SimpleNamespace(username="Nobara_Xprobot")}))
         fake_u = SimpleNamespace(first_name="Sung")
         gp = panels.group_start_panel(fake_ctx, fake_u)
         gp_rich = gp.to_rich_payload()
         self.assertEqual(gp_rich["blocks"][0]["type"], "blockquote")
-        self.assertIn("𝖧𝖾𝗅𝗅𝗈, Sung <3", gp_rich["blocks"][0]["blocks"][0]["text"])
+        gp_segs = gp_rich["blocks"][0]["blocks"][0]["text"]
+        self.assertIsInstance(gp_segs, list)
+        self.assertEqual(gp_segs[0], {"type": "custom_emoji", "custom_emoji_id": "5172834782823842584", "alternative_text": "✨"})
+        self.assertIn("𝖧𝖾𝗅𝗅𝗈, Sung <3", "".join(s for s in gp_segs if isinstance(s, str)))
         self.assertEqual(gp_rich["blocks"][1]["buttons"][0]["text"], "Sᴛᴀʀᴛ ɪɴ ᴘᴍ")
         self.assertEqual(gp_rich["blocks"][1]["buttons"][0]["url"], "https://t.me/Nobara_Xprobot?start=help")
         self.assertEqual(gp_rich["blocks"][1]["buttons"][0]["style"], "primary")
+
+        # All 24 premium emojis auto-upgrade in T() without double-wrapping existing <tg-emoji>
+        self.assertGreaterEqual(len(config.PREMIUM_EMOJIS), 24)
+        t_up = T("Hello ✨ ⚡ 👑")
+        self.assertIn('<tg-emoji emoji-id="5172834782823842584">✨</tg-emoji>', t_up)
+        self.assertIn('<tg-emoji emoji-id="6222259738944477212">⚡</tg-emoji>', t_up)
+        self.assertIn('<tg-emoji emoji-id="6186180179707042232">👑</tg-emoji>', t_up)
 
         html_text, markup = panel.to_html_and_markup()
         self.assertIn("<blockquote>", html_text)
@@ -199,6 +215,7 @@ class TestModulePureLogic(unittest.TestCase):
         # Verify all strictly disjoint watcher handler groups are populated
         for grp in (
             config.ANTIFLOOD_GROUP,
+            config.REQUEST_VERIFY_START_GROUP,
             config.FILTERS_GROUP,
             config.NIGHTMODE_GROUP,
             config.PANEL_GROUP,
@@ -212,6 +229,8 @@ class TestModulePureLogic(unittest.TestCase):
             config.WELCOME_GROUP,
             config.ANNOUNCEMENTS_GROUP,
             config.WORDSEEK_GROUP,
+            config.REQUEST_JOIN_GROUP,
+            config.REQUEST_DM_GROUP,
             config.LOGCHANNEL_POST_GROUP,
             config.LOGCHANNEL_FWD_GROUP,
             config.TRACKER_GROUP,
@@ -406,6 +425,20 @@ class TestModulePureLogic(unittest.TestCase):
         self.assertEqual(dbase._extract_int_id({"_id": 12345}, ("user_id", "id", "_id")), 12345)
         self.assertEqual(dbase._extract_int_id({"chat_id": "-100999"}, ("chat_id", "_id")), -100999)
         self.assertIsNone(dbase._extract_int_id({"_id": "not-a-number"}, ("user_id", "_id")))
+
+        # Join-request Rich Table card + inline keyboard + help entry
+        from types import SimpleNamespace
+        fake_req_u = SimpleNamespace(full_name="Eren Yeager", id=4242, username="eren")
+        fake_adm = SimpleNamespace(full_name="Mikasa", id=9999)
+        rq_card = request_mod._request_panel(fake_req_u, use_emoji=True)
+        self.assertEqual(rq_card["blocks"][1]["type"], "table")
+        self.assertEqual(len(rq_card["blocks"][1]["cells"]), 3)
+        rq_kb = request_mod._request_keyboard(4242)
+        self.assertEqual(rq_kb.inline_keyboard[0][0].callback_data, "rq:a:4242")
+        self.assertEqual(rq_kb.inline_keyboard[0][1].callback_data, "rq:d:4242")
+        res_card = request_mod._result_panel("Eren Yeager", 4242, "eren", True, fake_adm, True)
+        self.assertEqual(res_card["blocks"][0]["text"][0]["custom_emoji_id"], request_mod.ACCEPTED_EMOJI_ID)
+        self.assertIn("request", [k for k, *_ in panels.HELP_SECTIONS])
 
 
 class TestResilienceAsync(unittest.IsolatedAsyncioTestCase):

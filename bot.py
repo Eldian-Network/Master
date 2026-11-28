@@ -34,6 +34,7 @@ from modules import (
     nsfw,
     panels,
     purge,
+    request as request_mod,
     roleassign,
     snipe,
     startlogs,
@@ -118,6 +119,7 @@ async def _post_init(app: Application) -> None:
         *purge.COMMANDS,
         *filters_mod.COMMANDS,
         *welcome.COMMANDS,
+        *request_mod.COMMANDS,
         *announcements.COMMANDS,
         *nightmode.COMMANDS,
         *cleancommand.COMMANDS,
@@ -199,6 +201,8 @@ def build_application(token: str | None = None) -> Application:
     purge.register(app)
     nsfw.register(app)
     welcome.register(app)
+    request_mod.set_start_handler(panels.start_cmd)
+    request_mod.register(app)
     announcements.register(app)
     couple.register(app)
     fun.register(app)
