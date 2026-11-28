@@ -71,8 +71,28 @@ class TestFontAndRichPanel(unittest.TestCase):
     def test_styled_button_and_rich_panel(self):
         panel = panels.help_module_panel(0)
         payload = panel.to_rich_payload()
-        self.assertIn("blocks", payload)
-        self.assertGreaterEqual(len(payload["blocks"]), 4)
+        # Verify native Bot API 10.x rich_message payload uses valid block types (no raw HTML)
+        rich_types = {b["type"] for b in payload["blocks"]}
+        self.assertTrue(rich_types.issubset({"blockquote", "paragraph", "divider", "buttons", "footer"}))
+        self.assertIn("blockquote", rich_types)
+        self.assertIn("buttons", rich_types)
+        self.assertNotIn("block_quotation", rich_types)
+        self.assertNotIn("expandable_block_quotation", rich_types)
+        first_quote_txt = payload["blocks"][0]["blocks"][0]["text"]
+        self.assertNotIn("<b>", first_quote_txt)
+        self.assertNotIn("<tg-emoji", first_quote_txt)
+
+        # Group /start & /help panel matches exact Sᴛᴀʀᴛ ɪɴ ᴘᴍ deep-link format
+        from types import SimpleNamespace
+        fake_ctx = SimpleNamespace(application=SimpleNamespace(bot_data={"me": SimpleNamespace(username="Nobara_Xprobot")}))
+        fake_u = SimpleNamespace(first_name="Sung")
+        gp = panels.group_start_panel(fake_ctx, fake_u)
+        gp_rich = gp.to_rich_payload()
+        self.assertEqual(gp_rich["blocks"][0]["type"], "blockquote")
+        self.assertIn("𝖧𝖾𝗅𝗅𝗈, Sung <3", gp_rich["blocks"][0]["blocks"][0]["text"])
+        self.assertEqual(gp_rich["blocks"][1]["buttons"][0]["text"], "Sᴛᴀʀᴛ ɪɴ ᴘᴍ")
+        self.assertEqual(gp_rich["blocks"][1]["buttons"][0]["url"], "https://t.me/Nobara_Xprobot?start=help")
+        self.assertEqual(gp_rich["blocks"][1]["buttons"][0]["style"], "primary")
 
         html_text, markup = panel.to_html_and_markup()
         self.assertIn("<blockquote>", html_text)

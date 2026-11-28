@@ -164,7 +164,17 @@ def _final_panel(
     )
 
 
-async def _edit_status(status, panel: rp.RichPanel) -> None:
+async def _edit_status(ctx: ContextTypes.DEFAULT_TYPE, status, panel: rp.RichPanel) -> None:
+    if not status:
+        return
+    chat_id = getattr(status, "chat_id", None)
+    msg_id = getattr(status, "message_id", None)
+    if chat_id and msg_id:
+        try:
+            await rp.edit_message_panel(ctx.bot, chat_id, msg_id, panel)
+            return
+        except TelegramError:
+            pass
     html_text, markup = panel.to_html_and_markup()
     try:
         await status.edit_text(html_text, parse_mode=ParseMode.HTML, reply_markup=markup)
@@ -205,7 +215,7 @@ async def _run(
                     )
             await asyncio.sleep(PAUSE)
             if done % EDIT_EVERY == 0:
-                await _edit_status(status, _progress_panel(done, total, sent, failed, dead))
+                await _edit_status(ctx, status, _progress_panel(done, total, sent, failed, dead))
     except _Abort as e:
         reason = str(e)
     except Exception:
@@ -215,7 +225,7 @@ async def _run(
         ctx.application.bot_data["broadcast_running"] = False
         ctx.application.bot_data["broadcast_cancel"] = False
 
-    await _edit_status(status, _final_panel(owner, done, total, sent, failed, dead, reason))
+    await _edit_status(ctx, status, _final_panel(owner, done, total, sent, failed, dead, reason))
 
 
 async def broadcast_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

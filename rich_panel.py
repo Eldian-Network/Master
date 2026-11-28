@@ -1,45 +1,100 @@
-"""Unified Rich Message Panel engine for python-telegram-bot (PTB).
+"""Unified Native Bot API 10.x Rich Message Panel Engine for python-telegram-bot (PTB).
 
-Mirrors the Bot API 10.x rich_panel.py block layout (quote header, expandable
-quote sections, divider lines, 2-column coloured button rows with custom emoji
-icons, footer, bold-italic font schema):
-  * Attempts Bot API rich message format first when RICH_PANELS=1 and failures < 3.
-  * Automatically falls back to an identical styled HTML Rich Card + coloured
-    InlineKeyboardMarkup (with style="primary"|"success"|"danger" and
-    icon_custom_emoji_id) so EVERY button & panel works seamlessly across all
-    Telegram clients and PTB versions.
+Renders every panel across the bot as a native Bot API 10.x Rich Message Card
+(Eldian Links / Maki-style pill buttons INSIDE the message bubble, real hairline
+dividers, blockquotes, and footer) via `send_rich_message` & `edit_message_text`:
+  * Validated block types: `blockquote`, `paragraph`, `divider`, `buttons`, `footer`
+  * Adapts automatically if optional fields (`icon_custom_emoji_id`, `footer`,
+    `message_effect_id`) are rejected on a given chat/server without abandoning
+    native Rich Messages.
+  * Automatically converts raw dict API responses back into `telegram.Message`
+    objects so callers reading `.message_id`, `.chat_id`, or calling `.delete()`
+    work seamlessly.
+  * Falls back cleanly to identical styled HTML + coloured InlineKeyboardMarkup
+    only if a server does not support `send_rich_message`.
 """
 from __future__ import annotations
 
+import html as _html
 import logging
-import os
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyParameters
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 import config
-from common import B, F, T, pe, private_effect_kwargs, strip_button_icons, strip_custom_emojis
+from common import B, F, T, pe, private_effect_kwargs, strip_custom_emojis
 
 log = logging.getLogger("rich_panel")
 
 _fails: int = 0
 _MAX_FAILS: int = 3
+_rich_icons_ok: bool = True
+_rich_footer_ok: bool = True
 _DIVIDER_LINE: str = "━━━━━━━━━━━━━━━━━━━━"
+
+_CODE_RE = re.compile(r"<(?:code|pre)\b[^>]*>(.*?)</(?:code|pre)>", re.DOTALL | re.IGNORECASE)
+_TG_EMOJI_RE = re.compile(r'<tg-emoji\s+emoji-id="[^"]+">(.*?)</tg-emoji>', re.DOTALL | re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_PRESERVE_TOKEN_RE = re.compile(r"(\x00CODE\d+\x00|https?://\S+|tg://\S+|@[A-Za-z0-9_]{3,})")
 
 
 def rich_api_enabled() -> bool:
-    # Styled HTML + coloured InlineKeyboardButton (style + icon_custom_emoji_id) renders natively
-    # across all Telegram clients; only send raw sendRichMessage blocks if explicitly opted in.
-    return bool(config.RICH_PANELS and os.getenv("RICH_API_BLOCKS", "0") == "1" and _fails < _MAX_FAILS)
+    return bool(config.RICH_PANELS and _fails < _MAX_FAILS)
 
 
 def reset_rich_failures() -> None:
-    global _fails
+    global _fails, _rich_icons_ok, _rich_footer_ok
     _fails = 0
+    _rich_icons_ok = True
+    _rich_footer_ok = True
+
+
+def _html_to_rich_text(text: str, *, fancy: bool = True) -> str:
+    """Convert HTML-formatted panel prose into clean rich_message paragraph text.
+
+    - Preserves `<tg-emoji>` fallback emoji
+    - Strips HTML tags (`<b>`, `<i>`, `<a href=...>`, `<blockquote>`, etc.)
+    - Unescapes HTML entities (`&amp;`, `&lt;`, `&gt;`)
+    - Applies bold-italic font `F(...)` to prose while keeping `<code>` contents,
+      URLs, and `@mentions` readable in plain ASCII (unless `fancy=False`).
+    """
+    raw = str(text or "")
+    # 1. Keep fallback emoji from <tg-emoji>
+    raw = _TG_EMOJI_RE.sub(r"\1", raw)
+    # 2. Stash <code> / <pre> inner text so it stays un-fancified
+    code_stash: list[str] = []
+
+    def _stash_code(m: re.Match) -> str:
+        inner = _html.unescape(_HTML_TAG_RE.sub("", m.group(1)))
+        idx = len(code_stash)
+        code_stash.append(inner)
+        return f"\x00CODE{idx}\x00"
+
+    raw = _CODE_RE.sub(_stash_code, raw)
+    # 3. Strip remaining HTML tags and unescape entities
+    plain = _html.unescape(_HTML_TAG_RE.sub("", raw))
+
+    if fancy and config.RICH_FANCY:
+        parts = _PRESERVE_TOKEN_RE.split(plain)
+        out: list[str] = []
+        for idx, part in enumerate(parts):
+            if not part:
+                continue
+            if idx % 2 == 1:
+                out.append(part)
+            else:
+                out.append(F(part))
+        plain = "".join(out)
+
+    # 4. Restore stashed code spans
+    for idx, val in enumerate(code_stash):
+        plain = plain.replace(f"\x00CODE{idx}\x00", val)
+    return plain.strip()
 
 
 # ───────────────────────── BLOCK DEFINITIONS ─────────────────────────
@@ -62,16 +117,28 @@ class PanelButton:
             fancy=self.fancy,
         )
 
-    def to_rich_dict(self) -> dict[str, Any]:
+    def to_rich_dict(
+        self,
+        *,
+        include_icon: bool = True,
+        drop_tg_user_urls: bool = True,
+    ) -> dict[str, Any]:
         d: dict[str, Any] = {
             "text": F(self.label) if self.fancy else self.label,
             "style": self.style,
         }
-        if self.callback_data is not None:
-            d["callback_data"] = self.callback_data
-        elif self.url is not None:
-            d["url"] = self.url
-        if self.icon:
+        url = self.url
+        cb = self.callback_data
+        if drop_tg_user_urls and url and str(url).lower().startswith("tg://"):
+            url = None
+            cb = cb or "ui:owner"
+        if cb is not None:
+            d["callback_data"] = cb
+        elif url is not None:
+            d["url"] = url
+        else:
+            d["callback_data"] = "noop"
+        if include_icon and self.icon:
             d["icon_custom_emoji_id"] = str(self.icon)
         return d
 
@@ -81,16 +148,19 @@ class QuoteBlock:
     text: str
     emoji_id: str | None = None
     fallback_emoji: str = ""
+    fancy: bool = True
 
 
 @dataclass
 class ExpandableQuoteBlock:
     text: str
+    fancy: bool = True
 
 
 @dataclass
 class ParagraphBlock:
     text: str
+    fancy: bool = True
 
 
 @dataclass
@@ -106,45 +176,73 @@ class ButtonRow:
 @dataclass
 class FooterBlock:
     text: str
+    fancy: bool = True
 
 
 @dataclass
 class RichPanel:
     blocks: list[Any] = field(default_factory=list)
 
-    def to_rich_payload(self) -> dict[str, Any]:
-        """Serialize to Bot API 10.x rich_message JSON schema."""
+    def to_rich_payload(
+        self,
+        *,
+        include_icons: bool | None = None,
+        include_footer: bool | None = None,
+        drop_tg_user_urls: bool = True,
+    ) -> dict[str, Any]:
+        """Serialize to native Bot API 10.x `rich_message` JSON schema."""
+        use_icons = _rich_icons_ok if include_icons is None else include_icons
+        use_footer = _rich_footer_ok if include_footer is None else include_footer
         rich_blocks: list[dict[str, Any]] = []
+
         for blk in self.blocks:
             if isinstance(blk, QuoteBlock):
                 prefix = f"{blk.fallback_emoji} " if blk.fallback_emoji else ""
-                rich_blocks.append(
-                    {
-                        "type": "blockquote",
-                        "blocks": [{"type": "paragraph", "text": strip_custom_emojis(prefix + blk.text)}],
-                    }
-                )
+                txt = _html_to_rich_text(prefix + blk.text, fancy=blk.fancy)
+                if txt:
+                    rich_blocks.append(
+                        {
+                            "type": "blockquote",
+                            "blocks": [{"type": "paragraph", "text": txt}],
+                        }
+                    )
             elif isinstance(blk, ExpandableQuoteBlock):
-                rich_blocks.append(
-                    {
-                        "type": "blockquote",
-                        "blocks": [{"type": "paragraph", "text": strip_custom_emojis(blk.text)}],
-                    }
-                )
+                txt = _html_to_rich_text(blk.text, fancy=blk.fancy)
+                if txt:
+                    rich_blocks.append(
+                        {
+                            "type": "blockquote",
+                            "blocks": [{"type": "paragraph", "text": txt}],
+                        }
+                    )
             elif isinstance(blk, ParagraphBlock):
-                rich_blocks.append({"type": "paragraph", "text": strip_custom_emojis(blk.text)})
+                txt = _html_to_rich_text(blk.text, fancy=blk.fancy)
+                if txt:
+                    rich_blocks.append({"type": "paragraph", "text": txt})
             elif isinstance(blk, DividerBlock):
-                rich_blocks.append({"type": "divider"})
+                if rich_blocks and rich_blocks[-1].get("type") != "divider":
+                    rich_blocks.append({"type": "divider"})
             elif isinstance(blk, ButtonRow):
-                rich_blocks.append(
-                    {"type": "buttons", "buttons": [b.to_rich_dict() for b in blk.buttons]}
-                )
+                btns = [
+                    b.to_rich_dict(include_icon=use_icons, drop_tg_user_urls=drop_tg_user_urls)
+                    for b in blk.buttons
+                ]
+                if btns:
+                    rich_blocks.append({"type": "buttons", "buttons": btns})
             elif isinstance(blk, FooterBlock):
-                rich_blocks.append({"type": "footer", "text": strip_custom_emojis(blk.text)})
-        return {"blocks": rich_blocks}
+                txt = _html_to_rich_text(blk.text, fancy=blk.fancy)
+                if txt:
+                    if use_footer:
+                        rich_blocks.append({"type": "footer", "text": txt})
+                    else:
+                        rich_blocks.append({"type": "paragraph", "text": txt})
+
+        while rich_blocks and rich_blocks[-1].get("type") == "divider":
+            rich_blocks.pop()
+        return {"blocks": rich_blocks or [{"type": "paragraph", "text": F("Panel")}]}
 
     def to_html_and_markup(self) -> tuple[str, InlineKeyboardMarkup | None]:
-        """Render the exact same panel as styled HTML + coloured InlineKeyboardMarkup."""
+        """Render the same panel as styled HTML + coloured InlineKeyboardMarkup (fallback)."""
         html_parts: list[str] = []
         kb_rows: list[list[InlineKeyboardButton]] = []
 
@@ -155,21 +253,23 @@ class RichPanel:
                     prefix = pe(blk.emoji_id, blk.fallback_emoji or "🛡") + " "
                 elif blk.fallback_emoji:
                     prefix = f"{blk.fallback_emoji} "
-                html_parts.append(f"<blockquote>{prefix}{T(blk.text)}</blockquote>")
+                body = T(blk.text) if blk.fancy else str(blk.text)
+                html_parts.append(f"<blockquote>{prefix}{body}</blockquote>")
             elif isinstance(blk, ExpandableQuoteBlock):
-                html_parts.append(f"<blockquote expandable>{T(blk.text)}</blockquote>")
+                body = T(blk.text) if blk.fancy else str(blk.text)
+                html_parts.append(f"<blockquote expandable>{body}</blockquote>")
             elif isinstance(blk, ParagraphBlock):
-                html_parts.append(T(blk.text))
+                html_parts.append(T(blk.text) if blk.fancy else str(blk.text))
             elif isinstance(blk, DividerBlock):
                 html_parts.append(f"<code>{_DIVIDER_LINE}</code>")
             elif isinstance(blk, ButtonRow):
-                row = [b.to_ptb_button() for b in blk.buttons]
-                if row:
-                    kb_rows.append(row)
+                row_btns = [b.to_ptb_button() for b in blk.buttons]
+                if row_btns:
+                    kb_rows.append(row_btns)
             elif isinstance(blk, FooterBlock):
-                html_parts.append(f"<i>{T(blk.text)}</i>")
+                body = T(blk.text) if blk.fancy else str(blk.text)
+                html_parts.append(f"<i>{body}</i>")
 
-        # Remove consecutive dividers
         cleaned: list[str] = []
         for part in html_parts:
             if part == f"<code>{_DIVIDER_LINE}</code>" and (
@@ -202,24 +302,30 @@ def row(*buttons: PanelButton) -> ButtonRow:
     return ButtonRow(buttons=list(buttons))
 
 
-def quote(text: str, emoji_id: str | None = None, fallback: str = "") -> QuoteBlock:
-    return QuoteBlock(text=text, emoji_id=emoji_id, fallback_emoji=fallback)
+def quote(
+    text: str,
+    emoji_id: str | None = None,
+    fallback: str = "",
+    *,
+    fancy: bool = True,
+) -> QuoteBlock:
+    return QuoteBlock(text=text, emoji_id=emoji_id, fallback_emoji=fallback, fancy=fancy)
 
 
-def expandable_quote(text: str) -> ExpandableQuoteBlock:
-    return ExpandableQuoteBlock(text=text)
+def expandable_quote(text: str, *, fancy: bool = True) -> ExpandableQuoteBlock:
+    return ExpandableQuoteBlock(text=text, fancy=fancy)
 
 
-def para(text: str) -> ParagraphBlock:
-    return ParagraphBlock(text=text)
+def para(text: str, *, fancy: bool = True) -> ParagraphBlock:
+    return ParagraphBlock(text=text, fancy=fancy)
 
 
 def divider() -> DividerBlock:
     return DividerBlock()
 
 
-def footer(text: str | None = None) -> FooterBlock:
-    return FooterBlock(text=text or f"⚡ {config.FOOTER_TEXT}")
+def footer(text: str | None = None, *, fancy: bool = True) -> FooterBlock:
+    return FooterBlock(text=text or f"⚡ {config.FOOTER_TEXT}", fancy=fancy)
 
 
 def nav_blocks(
@@ -247,48 +353,19 @@ def nav_blocks(
     return blocks
 
 
-# ───────────────────────── SEND / EDIT ENGINE ─────────────────────────
-async def _try_send_rich_api(
-    ctx: ContextTypes.DEFAULT_TYPE,
-    chat_id: int,
-    panel: RichPanel,
-    reply_to: int | None = None,
-):
-    """Attempt native Bot API sendRichMessage if supported by the connected Bot API server."""
-    global _fails
-    if not rich_api_enabled():
-        return None
-    # Native sendRichMessage is only tried if the PTB Bot supports _post and endpoint exists
-    payload: dict[str, Any] = {
-        "chat_id": chat_id,
-        "rich_message": panel.to_rich_payload(),
-        **private_effect_kwargs(chat_id),
-    }
-    if reply_to:
-        payload["reply_parameters"] = {
-            "message_id": reply_to,
-            "allow_sending_without_reply": True,
-        }
-    try:
-        raw = await ctx.bot._post("sendRichMessage", payload)  # type: ignore[attr-defined]
-        _fails = 0
+# ───────────────────────── MESSAGE DESERIALIZER & MARKUP SANITIZER ─────────────────────────
+def _to_message(raw: Any, bot) -> Any:
+    """Convert raw dict from `do_api_request` into a PTB `Message` when possible."""
+    if isinstance(raw, Message):
         return raw
-    except BadRequest as e:
-        # Official Bot API returns 404/BadRequest for sendRichMessage -> disable immediately without wasting retries
-        _fails = _MAX_FAILS
-        log.info("Rich message API unsupported (%s) — using styled HTML panels", e)
-        return None
-    except Exception as e:
-        _fails += 1
-        if _fails <= _MAX_FAILS:
-            log.debug(
-                "Rich message API unavailable (%s: %s) [%d/%d] — using styled HTML panel",
-                type(e).__name__,
-                e,
-                _fails,
-                _MAX_FAILS,
-            )
-        return None
+    if isinstance(raw, dict):
+        try:
+            msg = Message.de_json(raw, bot)
+            if msg is not None:
+                return msg
+        except Exception:
+            pass
+    return raw
 
 
 def _sanitize_markup(
@@ -326,6 +403,121 @@ def _sanitize_markup(
     return InlineKeyboardMarkup(rows) if rows else None
 
 
+# ───────────────────────── NATIVE RICH MESSAGE SEND / EDIT ─────────────────────────
+async def _try_send_rich_api(
+    ctx: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    panel: RichPanel,
+    reply_to: int | None = None,
+):
+    """Send native Bot API 10.x Rich Message (`send_rich_message`) with adaptive capability fallback."""
+    global _fails, _rich_icons_ok, _rich_footer_ok
+    if not rich_api_enabled():
+        return None
+
+    use_icons = _rich_icons_ok
+    use_footer = _rich_footer_ok
+    eff = private_effect_kwargs(chat_id)
+    reply_param = (
+        {"message_id": reply_to, "allow_sending_without_reply": True}
+        if reply_to
+        else None
+    )
+
+    for _attempt in range(4):
+        kw: dict[str, Any] = {
+            "chat_id": chat_id,
+            "rich_message": panel.to_rich_payload(
+                include_icons=use_icons,
+                include_footer=use_footer,
+            ),
+            **eff,
+        }
+        if reply_param:
+            kw["reply_parameters"] = reply_param
+        try:
+            raw = await ctx.bot.do_api_request("send_rich_message", api_kwargs=kw)
+            _fails = 0
+            return _to_message(raw, ctx.bot)
+        except BadRequest as e:
+            err = str(e).lower()
+            # Recoverable optional-feature rejections — adapt and stay on native Rich Messages!
+            if "effect" in err and eff:
+                eff = {}
+                continue
+            if "reply" in err and reply_param:
+                reply_param = None
+                continue
+            if "footer" in err and use_footer:
+                use_footer = False
+                _rich_footer_ok = False
+                log.info("Rich message footer block unsupported — rendering footer as paragraph")
+                continue
+            if any(k in err for k in ("icon_custom_emoji", "emoji", "button")) and use_icons:
+                use_icons = False
+                _rich_icons_ok = False
+                log.info("Rich message button custom emojis unsupported — retrying native rich buttons")
+                continue
+            # Chat-level permission / target errors shouldn't disable rich panels globally
+            if any(k in err for k in ("not enough rights", "chat not found", "user is deactivated", "have no rights")):
+                raise
+            # Unsupported method / schema -> fall back to HTML
+            _fails += 1
+            log.warning("send_rich_message failed (%s) [%d/%d] — falling back to HTML panel", e, _fails, _MAX_FAILS)
+            return None
+        except Exception as e:
+            _fails += 1
+            log.debug("send_rich_message error (%s: %s) [%d/%d]", type(e).__name__, e, _fails, _MAX_FAILS)
+            return None
+    return None
+
+
+async def _try_edit_rich_api(
+    bot,
+    chat_id: int,
+    message_id: int,
+    panel: RichPanel,
+) -> bool:
+    """Edit an existing message into a native Bot API 10.x Rich Message."""
+    global _rich_icons_ok, _rich_footer_ok
+    if not rich_api_enabled():
+        return False
+
+    use_icons = _rich_icons_ok
+    use_footer = _rich_footer_ok
+
+    for _attempt in range(3):
+        kw: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "rich_message": panel.to_rich_payload(
+                include_icons=use_icons,
+                include_footer=use_footer,
+            ),
+        }
+        try:
+            await bot.do_api_request("edit_message_text", api_kwargs=kw)
+            return True
+        except BadRequest as e:
+            err = str(e).lower()
+            if "message is not modified" in err or "not modified" in err:
+                return True
+            if "footer" in err and use_footer:
+                use_footer = False
+                _rich_footer_ok = False
+                continue
+            if any(k in err for k in ("icon_custom_emoji", "emoji", "button")) and use_icons:
+                use_icons = False
+                _rich_icons_ok = False
+                continue
+            log.debug("edit_message_text rich_message failed (%s) — falling back to HTML edit", e)
+            return False
+        except Exception as e:
+            log.debug("edit_message_text rich_message error (%s)", e)
+            return False
+    return False
+
+
 async def send_panel(
     ctx: ContextTypes.DEFAULT_TYPE,
     chat_id: int,
@@ -334,7 +526,7 @@ async def send_panel(
     reply_to: int | None = None,
     disable_web_page_preview: bool = True,
 ):
-    """Send a RichPanel (trying Bot API rich message first, then styled HTML + coloured buttons)."""
+    """Send a RichPanel (native Bot API 10.x Rich Message first, HTML + coloured buttons fallback)."""
     rich_res = await _try_send_rich_api(ctx, chat_id, panel, reply_to=reply_to)
     if rich_res is not None:
         return rich_res
@@ -356,9 +548,8 @@ async def send_panel(
         return await ctx.bot.send_message(chat_id, html_text, **kwargs)
     except BadRequest as e:
         err = str(e).lower()
-        log.warning("send_panel primary attempt failed (%s), retrying with fallbacks", e)
+        log.warning("send_panel HTML attempt failed (%s), retrying with fallbacks", e)
 
-        # 1) Strip unsupported private message_effect_id
         if "effect" in err and "message_effect_id" in kwargs:
             kwargs.pop("message_effect_id", None)
             try:
@@ -367,7 +558,6 @@ async def send_panel(
                 e = e2
                 err = str(e).lower()
 
-        # 2) Strip broken reply_parameters if original message vanished
         if "reply" in err and "reply_parameters" in kwargs:
             kwargs.pop("reply_parameters", None)
             try:
@@ -376,7 +566,6 @@ async def send_panel(
                 e = e2
                 err = str(e).lower()
 
-        # 3) Sanitize tg://user?id= buttons (Button_user_invalid / Button_url_invalid)
         if ("button_user" in err or "button_url" in err) and markup is not None:
             kwargs["reply_markup"] = _sanitize_markup(markup, drop_tg_user_urls=True)
             try:
@@ -385,7 +574,6 @@ async def send_panel(
                 e = e2
                 err = str(e).lower()
 
-        # 4) Strip custom emojis & button icons (keep coloured styles + safe URLs)
         if any(k in err for k in ("emoji", "icon_custom_emoji", "style", "button", "document", "entity", "parse")):
             cleaned = strip_custom_emojis(html_text)
             kwargs.pop("message_effect_id", None)
@@ -395,19 +583,74 @@ async def send_panel(
                 )
             try:
                 return await ctx.bot.send_message(chat_id, cleaned, **kwargs)
-            except BadRequest as e3:
-                log.warning("send_panel icon-stripped retry failed (%s), trying plain buttons", e3)
+            except BadRequest:
                 if markup is not None:
                     kwargs["reply_markup"] = _sanitize_markup(
                         markup, plain_only=True, drop_tg_user_urls=True
                     )
                 try:
                     return await ctx.bot.send_message(chat_id, cleaned, **kwargs)
-                except BadRequest as e4:
-                    log.warning("send_panel plain-button retry failed (%s), sending text only", e4)
+                except BadRequest:
                     kwargs.pop("reply_markup", None)
                     return await ctx.bot.send_message(chat_id, cleaned, **kwargs)
         raise
+
+
+async def edit_message_panel(
+    bot,
+    chat_id: int,
+    message_id: int,
+    panel: RichPanel,
+    *,
+    disable_web_page_preview: bool = True,
+) -> bool:
+    """Edit any message by (chat_id, message_id) into a RichPanel (native Rich API first)."""
+    if await _try_edit_rich_api(bot, chat_id, message_id, panel):
+        return True
+
+    html_text, markup = panel.to_html_and_markup()
+    try:
+        await bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=message_id,
+            text=html_text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
+            disable_web_page_preview=disable_web_page_preview,
+        )
+        return True
+    except BadRequest as e:
+        err = str(e).lower()
+        if "message is not modified" in err or "not modified" in err:
+            return True
+        if any(k in err for k in ("emoji", "icon_custom_emoji", "style", "button", "entity", "parse")):
+            cleaned = strip_custom_emojis(html_text)
+            stripped_kb = _sanitize_markup(markup, strip_icons=True, drop_tg_user_urls=True)
+            try:
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=cleaned,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=stripped_kb,
+                    disable_web_page_preview=disable_web_page_preview,
+                )
+                return True
+            except BadRequest:
+                plain_kb = _sanitize_markup(markup, plain_only=True, drop_tg_user_urls=True)
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=cleaned,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=plain_kb,
+                    disable_web_page_preview=disable_web_page_preview,
+                )
+                return True
+        raise
+    except TelegramError as e:
+        log.warning("edit_message_panel error: %s", e)
+        return False
 
 
 async def edit_panel(
@@ -416,7 +659,13 @@ async def edit_panel(
     *,
     disable_web_page_preview: bool = True,
 ) -> bool:
-    """Edit an existing callback query message into a new RichPanel."""
+    """Edit an existing callback query message into a new RichPanel (native Rich API first)."""
+    msg = getattr(query, "message", None)
+    bot = getattr(query, "get_bot", lambda: None)() if hasattr(query, "get_bot") else None
+    if msg is not None and bot is not None:
+        if await _try_edit_rich_api(bot, msg.chat_id, msg.message_id, panel):
+            return True
+
     html_text, markup = panel.to_html_and_markup()
     try:
         await query.edit_message_text(
@@ -465,7 +714,7 @@ def quick_panel(
     fallback_emoji: str = "",
     include_footer: bool = False,
 ) -> RichPanel:
-    """Convenience builder for concise status/action cards using rich_panel layout."""
+    """Convenience builder for concise status/action cards using native rich_panel layout."""
     blocks: list[Any] = [quote(header, emoji_id=emoji_id, fallback=fallback_emoji)]
     if body:
         blocks.append(para(body))

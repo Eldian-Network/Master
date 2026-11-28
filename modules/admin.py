@@ -13,7 +13,7 @@ import logging
 import secrets
 from collections import OrderedDict
 
-from telegram import Bot, Update
+from telegram import Bot, ChatPermissions, Update
 from telegram.constants import ChatMemberStatus, ChatType
 from telegram.error import TelegramError
 from telegram.ext import CallbackQueryHandler, ContextTypes
@@ -448,6 +448,7 @@ async def demote_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await say(ctx, chat.id, T("<blockquote>ℹ️ I cannot demote myself.</blockquote>"), reply_to=msg.message_id)
         return
 
+    tm = None
     try:
         tm = await ctx.bot.get_chat_member(chat.id, target.id)
         if tm.status == ChatMemberStatus.OWNER:
@@ -459,16 +460,39 @@ async def demote_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except TelegramError:
         pass
 
+    is_target_bot = bool(tm and getattr(tm.user, "is_bot", False))
     try:
         await ctx.bot.promote_chat_member(chat.id, target.id, **_filter_promote_kwargs(DEMOTE_RIGHTS))
     except TelegramError as e:
-        await say(
-            ctx,
-            chat.id,
-            T(f"<blockquote>❌ Demotion failed: <code>{esc(e)}</code>\n<i>(Telegram only lets a bot demote admins it promoted.)</i></blockquote>"),
-            reply_to=msg.message_id,
-        )
-        return
+        if is_target_bot:
+            # Bot-demote bypass: restrict -> immediately restore all_permissions
+            try:
+                await ctx.bot.restrict_chat_member(
+                    chat.id,
+                    target.id,
+                    permissions=ChatPermissions(can_send_messages=False),
+                )
+                await ctx.bot.restrict_chat_member(
+                    chat.id,
+                    target.id,
+                    permissions=ChatPermissions.all_permissions(),
+                )
+            except TelegramError as e2:
+                await say(
+                    ctx,
+                    chat.id,
+                    T(f"<blockquote>❌ Bot demotion failed: <code>{esc(e2)}</code></blockquote>"),
+                    reply_to=msg.message_id,
+                )
+                return
+        else:
+            await say(
+                ctx,
+                chat.id,
+                T(f"<blockquote>❌ Demotion failed: <code>{esc(e)}</code>\n<i>(Telegram only lets a bot demote admins it promoted.)</i></blockquote>"),
+                reply_to=msg.message_id,
+            )
+            return
 
     _invalidate_admin_caches(chat.id)
     info = {

@@ -361,6 +361,34 @@ async def group_settings_panel(chat_id: int, chat_title: str) -> rp.RichPanel:
     )
 
 
+def build_group_start_text(first_name: str) -> str:
+    return (
+        f'<tg-emoji emoji-id="5172834782823842584">✨</tg-emoji> '
+        f"<b>𝖧𝖾𝗅𝗅𝗈, {esc(first_name or 'User')} &lt;3</b>\n"
+        f'<tg-emoji emoji-id="5447410659077661506">🌐</tg-emoji> '
+        f"𝖢𝗅𝗂𝖼𝗄 𝗍𝗁𝖾 𝖻𝗎𝗍𝗍𝗈𝗇 𝖻𝖾𝗅𝗈𝗐 𝗍𝗈 𝖾𝗑𝗉𝗅𝗈𝗋𝖾 𝗆𝗒 𝖿𝖾𝖺𝗍𝗎𝗋𝖾𝗌!"
+    )
+
+
+def group_start_panel(ctx: ContextTypes.DEFAULT_TYPE, user, *, start_param: str = "help") -> rp.RichPanel:
+    me = ctx.application.bot_data.get("me")
+    username = me.username if me else "Nobara_Xprobot"
+    fname = getattr(user, "first_name", None) or "User"
+    return rp.RichPanel(
+        blocks=[
+            rp.quote(build_group_start_text(fname), fancy=False),
+            rp.row(
+                rp.btn(
+                    "Sᴛᴀʀᴛ ɪɴ ᴘᴍ",
+                    url=f"https://t.me/{username}?start={start_param}",
+                    style="primary",
+                    fancy=False,
+                )
+            ),
+        ]
+    )
+
+
 async def start_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
     if not msg or not chat or not user:
@@ -371,6 +399,18 @@ async def start_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         pass
     if chat.type == ChatType.PRIVATE:
         await startlogs.log_user_start(ctx, user)
+        deep = (ctx.args[0].lower() if ctx.args else "").strip()
+        if deep == "help":
+            await rp.send_panel(ctx, chat.id, help_index_panel(0), reply_to=msg.message_id)
+            return
+        if deep.startswith("help_"):
+            mod_q = deep[5:]
+            for idx, (key, _title, _em, _txt) in enumerate(HELP_SECTIONS):
+                if mod_q == key or mod_q in key:
+                    await rp.send_panel(ctx, chat.id, help_module_panel(idx), reply_to=msg.message_id)
+                    return
+            await rp.send_panel(ctx, chat.id, help_index_panel(0), reply_to=msg.message_id)
+            return
         await rp.send_panel(
             ctx,
             chat.id,
@@ -379,12 +419,16 @@ async def start_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             disable_web_page_preview=not bool(config.START_IMG_URL),
         )
     else:
-        await rp.send_panel(ctx, chat.id, await group_settings_panel(chat.id, chat.title or str(chat.id)), reply_to=msg.message_id)
+        await rp.send_panel(ctx, chat.id, group_start_panel(ctx, user, start_param="help"), reply_to=msg.message_id)
 
 
 async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    msg, chat = update.effective_message, update.effective_chat
+    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
     if not msg or not chat:
+        return
+    if chat.type != ChatType.PRIVATE:
+        param = f"help_{ctx.args[0].lower()}" if ctx.args else "help"
+        await rp.send_panel(ctx, chat.id, group_start_panel(ctx, user, start_param=param), reply_to=msg.message_id)
         return
     if ctx.args:
         q_arg = ctx.args[0].lower()
