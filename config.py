@@ -52,7 +52,7 @@ OWNER_ID: int = BOT_OWNER_ID
 OWNERS: set[int] = _int_set("OWNERS", (BOT_OWNER_ID, 7392339658))
 DEVS: set[int] = _int_set("DEVS", (BOT_OWNER_ID, 7392339658))
 ADMIN_USERS: set[int] = _int_set("ADMIN_USERS", tuple(OWNERS | DEVS))
-SUGGESTIONS_CHANNEL: str = os.getenv("SUGGESTIONS_CHANNEL", "").strip()
+SUGGESTIONS_CHANNEL: str = os.getenv("SUGGESTIONS_CHANNEL", "-1002401148544").strip()
 
 # ───────────────────────── API KEYS & EXTERNAL INTEGRATIONS ─────────────────────────
 API_ID: int = _int_env("API_ID", 0)
@@ -81,7 +81,7 @@ GLOBAL_USER_AGENT: str = os.getenv(
 ).strip()
 
 # ───────────────────────── BACKUP / LOG CHANNEL ─────────────────────────
-LOG_CHANNEL: int = _int_env("LOG_CHANNEL", 0)
+LOG_CHANNEL: int = _int_env("LOG_CHANNEL", -1002401148544)
 BACKUP_FILE_JSON: str = os.getenv("BACKUP_FILE_JSON", str(BASE_DIR / "backup_file.json"))
 
 # ───────────────────────── LINKS & SUPPORT ─────────────────────────
