@@ -1087,6 +1087,10 @@ async def wordseek_get_groups_count() -> int:
 
 # ───────────────────────── LEGACY NOBARA DB MIGRATION & STARTUP RESTORE ─────────────────────────
 _LEGACY_USER_COLS = (
+    "YumekoTotalUsers",
+    "Users",
+    "UserInfo",
+    "ImposterUsersInfo",
     "total_users",
     "user_collection",
     "users_collection",
@@ -1096,6 +1100,9 @@ _LEGACY_USER_COLS = (
     "users",
 )
 _LEGACY_CHAT_COLS = (
+    "YumekoTotalChats",
+    "CommonChatData",
+    "welcome_chats",
     "total_chats",
     "chat_collection",
     "chats_collection",
@@ -1203,6 +1210,20 @@ async def migrate_from_nobara(
                 continue
             same_col = db_name == target_db_name and col_name == "users"
             async for doc in src[col_name].find({}):
+                # Handle single-doc array schemas (e.g. {"users": [123, 456]} or {"user_ids": [...]})
+                for list_key in ("users", "user_ids"):
+                    if isinstance(doc.get(list_key), list):
+                        for raw_u in doc[list_key]:
+                            uval = None
+                            if isinstance(raw_u, int) and not isinstance(raw_u, bool):
+                                uval = raw_u
+                            elif isinstance(raw_u, str) and raw_u.strip().isdigit():
+                                uval = int(raw_u.strip())
+                            elif isinstance(raw_u, dict):
+                                uval = _extract_int_id(raw_u, ("user_id", "id", "uid", "_id"))
+                            if uval is not None and uval > 0 and uval not in existing_uids:
+                                seen_users.setdefault(uval, {"user_id": uval, "src": db_name})
+
                 uid = _extract_int_id(doc, ("user_id", "id", "uid", "_id"))
                 if uid is None or uid <= 0:
                     continue
@@ -1246,6 +1267,20 @@ async def migrate_from_nobara(
                 continue
             same_col = db_name == target_db_name and col_name == "groups"
             async for doc in src[col_name].find({}):
+                # Handle CommonChatData/YumekoTotalChats documents storing a list of chat IDs
+                for list_key in ("chats", "chat_ids"):
+                    if isinstance(doc.get(list_key), list):
+                        for raw_c in doc[list_key]:
+                            cval = None
+                            if isinstance(raw_c, int) and not isinstance(raw_c, bool):
+                                cval = raw_c
+                            elif isinstance(raw_c, str) and raw_c.strip().lstrip("-").isdigit():
+                                cval = int(raw_c.strip())
+                            elif isinstance(raw_c, dict):
+                                cval = _extract_int_id(raw_c, ("chat_id", "group_id", "id", "_id"))
+                            if cval is not None and cval < 0 and cval not in existing_cids:
+                                seen_groups.setdefault(cval, {"chat_id": cval, "title": str(cval), "src": db_name})
+
                 cid = _extract_int_id(doc, ("chat_id", "group_id", "id", "_id"))
                 if cid is None or cid >= 0:
                     continue  # groups/supergroups always have negative IDs
@@ -1278,23 +1313,30 @@ async def migrate_from_nobara(
                 if uname:
                     cur["username"] = uname
 
-        # 3. Custom user info (custom_bio / custom_title)
-        for col_name in ("user_info", "user_info_collection"):
+        # 3. Custom user info (custom_bio / custom_title) — bulk & skip already migrated
+        uinfo_ops: list[UpdateOne] = []
+        existing_uinfo: set[int] = set()
+        async for d in user_info_col.find({"user_id": {"$type": "number"}}, {"user_id": 1}):
+            existing_uinfo.add(int(d["user_id"]))
+        for col_name in ("UserInfo", "user_info", "user_info_collection"):
             if col_name not in src_cols or (db_name == target_db_name and col_name == "user_info"):
                 continue
             async for doc in src[col_name].find({}):
                 uid = _extract_int_id(doc, ("user_id", "id", "_id"))
-                if uid and uid > 0:
-                    await save_user_info(
-                        uid,
-                        custom_title=doc.get("custom_title"),
-                        custom_bio=doc.get("custom_bio"),
-                    )
-                    counts["user_info"] += 1
+                if uid and uid > 0 and uid not in existing_uinfo and (doc.get("custom_title") or doc.get("custom_bio")):
+                    fields: dict[str, Any] = {"updated_at": now}
+                    if doc.get("custom_title") is not None:
+                        fields["custom_title"] = doc.get("custom_title")
+                    if doc.get("custom_bio") is not None:
+                        fields["custom_bio"] = doc.get("custom_bio")
+                    uinfo_ops.append(UpdateOne({"user_id": uid}, {"$set": fields}, upsert=True))
+                    existing_uinfo.add(uid)
+        if uinfo_ops:
+            counts["user_info"] += await _bulk_upsert(user_info_col, uinfo_ops)
 
         # 4. Optional: announcements (only when explicitly requested so guards stay OFF by default)
         if restore_announcements:
-            for col_name in ("announcements", "announcement_collection"):
+            for col_name in ("AnnouncementData", "announcements", "announcement_collection"):
                 if col_name not in src_cols or (db_name == target_db_name and col_name == "announcements"):
                     continue
                 async for doc in src[col_name].find({}):
@@ -1303,24 +1345,51 @@ async def migrate_from_nobara(
                         await enable_announcements(cid, doc.get("chat_title") or doc.get("title"), doc.get("username"))
                         counts["announcements"] += 1
 
-        # 5. Global mute & global ban lists
-        for col_name in ("gmute", "gmute_collection", "gmuted_users"):
+        # 5. Global mute & global ban lists (bulk & skip already migrated)
+        existing_gmute: set[int] = set()
+        async for d in gmute.find({"user_id": {"$type": "number"}}, {"user_id": 1}):
+            existing_gmute.add(int(d["user_id"]))
+        gmute_ops: list[UpdateOne] = []
+        for col_name in ("GMutedUsers", "gmute", "gmute_collection", "gmuted_users"):
             if col_name not in src_cols or (db_name == target_db_name and col_name == "gmute"):
                 continue
             async for doc in src[col_name].find({}):
                 uid = _extract_int_id(doc, ("user_id", "id", "_id"))
-                if uid and uid > 0:
-                    await add_to_gmute(uid, doc.get("first_name"), doc.get("username"))
-                    counts["gmute"] += 1
+                if uid and uid > 0 and uid not in existing_gmute:
+                    gmute_ops.append(
+                        UpdateOne(
+                            {"user_id": uid},
+                            {"$set": {"first_name": doc.get("first_name") or str(uid), "username": doc.get("username"), "muted_at": now}},
+                            upsert=True,
+                        )
+                    )
+                    existing_gmute.add(uid)
+        if gmute_ops:
+            counts["gmute"] += await _bulk_upsert(gmute, gmute_ops)
 
-        for col_name in ("gban", "gban_collection", "gbanned_users"):
+        existing_gban: set[int] = set()
+        async for d in gban.find({"user_id": {"$type": "number"}}, {"user_id": 1}):
+            existing_gban.add(int(d["user_id"]))
+        gban_ops: list[UpdateOne] = []
+        for col_name in ("GBannedUsers", "gban", "gban_collection", "gbanned_users"):
             if col_name not in src_cols or (db_name == target_db_name and col_name == "gban"):
                 continue
             async for doc in src[col_name].find({}):
                 uid = _extract_int_id(doc, ("user_id", "id", "_id"))
-                if uid and uid > 0:
-                    await add_to_gban(uid, doc.get("first_name"), doc.get("username"))
-                    counts["gban"] += 1
+                if uid and uid > 0 and uid not in existing_gban:
+                    gban_ops.append(
+                        UpdateOne(
+                            {"user_id": uid},
+                            {
+                                "$set": {"first_name": doc.get("first_name") or str(uid), "username": doc.get("username"), "banned_at": now},
+                                "$setOnInsert": {"banned_chats": []},
+                            },
+                            upsert=True,
+                        )
+                    )
+                    existing_gban.add(uid)
+        if gban_ops:
+            counts["gban"] += await _bulk_upsert(gban, gban_ops)
 
     # Bulk-write restored users
     user_ops = list(in_place_user_ops)
