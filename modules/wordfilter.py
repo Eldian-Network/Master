@@ -254,7 +254,7 @@ def _new_token(info: dict) -> str:
 
 
 def _status_panel(chat_id: int, cfg: dict) -> rp.RichPanel:
-    enabled = bool(cfg.get("wf_on", True))
+    enabled = bool(cfg.get("wf_on", False))
     mode = cfg.get("wf_mode", "delete")
     disabled_cats = set(cfg.get("wf_disabled_cats") or [])
     custom_cnt = len(cfg.get("wf_custom_words") or [])
@@ -326,7 +326,7 @@ async def _wordfilter_watcher(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     cfg = await _get_cfg(chat.id)
-    if not cfg.get("wf_on", True):
+    if not cfg.get("wf_on", False):
         return
 
     if cfg.get("wf_permit_bypass", False) and await is_user_permitted(chat.id, user.id, user.username):
@@ -549,7 +549,7 @@ async def wordfilter_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await qy.answer("Only admins can change this.", show_alert=True)
             return
         cfg = await _get_cfg(chat_id, fresh=True)
-        new_on = not bool(cfg.get("wf_on", True))
+        new_on = not bool(cfg.get("wf_on", False))
         cfg = await _save_cfg(chat_id, wf_on=new_on)
         await rp.edit_panel(qy, _status_panel(chat_id, cfg))
         await qy.answer(f"WordFilter {'ON' if new_on else 'OFF'}")

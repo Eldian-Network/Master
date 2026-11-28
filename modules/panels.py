@@ -96,12 +96,20 @@ async def home_panel(ctx: ContextTypes.DEFAULT_TYPE, user) -> rp.RichPanel:
     bot_name = config.BOT_NAME or (me.first_name if me else "Nobara Kugisaki")
     bot_m = mention(me.id, bot_name) if me else f"<b>{esc(bot_name)}</b>"
     user_m = mention(user)
-    stats = await dbase.db_stats()
+    try:
+        stats = await dbase.db_stats()
+    except Exception:
+        stats = {"active_users": 0, "active_groups": 0, "gmuted": 0, "gbanned": 0}
     add_url = (
         f"https://t.me/{username}?startgroup=true"
         "&admin=delete_messages+restrict_members+ban_users+pin_messages+invite_users+change_info+promote_members"
     )
     img_anchor = f'<a href="{esc(config.START_IMG_URL)}">✨</a> ' if config.START_IMG_URL else "✨ "
+    owner_btn = (
+        rp.btn("Owner", url=config.OWNER_URL, style="primary", icon=config.MAIN_OWNER_EMOJI_ID)
+        if config.OWNER_URL.startswith(("https://", "http://"))
+        else rp.btn("Owner", "ui:owner", style="primary", icon=config.MAIN_OWNER_EMOJI_ID)
+    )
 
     intro = (
         f"<b>Hey, {user_m} 🧸</b>\n"
@@ -136,13 +144,31 @@ async def home_panel(ctx: ContextTypes.DEFAULT_TYPE, user) -> rp.RichPanel:
             ),
             rp.row(
                 rp.btn("Support", url=config.SUPPORT_URL, style="primary", icon=config.MAIN_SUPPORT_EMOJI_ID),
-                rp.btn("Owner", url=config.OWNER_URL, style="primary", icon=config.MAIN_OWNER_EMOJI_ID),
+                owner_btn,
             ),
             rp.row(
                 rp.btn("My Profile", "ui:profile", style="primary", icon=config.HELP_EMOJI_IDS[2]),
                 rp.btn("Source Code", "source_code", style="primary", icon=config.MAIN_SOURCE_EMOJI_ID),
             ),
             rp.divider(),
+            rp.footer(),
+        ]
+    )
+
+
+def owner_panel() -> rp.RichPanel:
+    body = (
+        f"👑 <b>Bot Owner:</b> {mention(config.BOT_OWNER_ID, 'Owner')}\n"
+        f"👨‍💻 <b>Developer:</b> <a href=\"tg://user?id=7392339658\">𝐒ᴜɴɢ ⌯ 𝐉ɪɴᴡᴏᴏ</a>\n"
+        f"💬 <b>Support Chat:</b> {esc(config.SUPPORT_CHAT)}"
+    )
+    return rp.RichPanel(
+        blocks=[
+            rp.quote("Bot Owner & Support", emoji_id=config.MAIN_OWNER_EMOJI_ID, fallback="👑"),
+            rp.para(body),
+            rp.divider(),
+            rp.row(rp.btn("Support Group", url=config.SUPPORT_URL, style="success", icon=config.MAIN_SUPPORT_EMOJI_ID)),
+            *rp.nav_blocks(back_cb="ui:home", close_cb="ui:close"),
             rp.footer(),
         ]
     )
@@ -302,7 +328,7 @@ async def group_settings_panel(chat_id: int, chat_title: str) -> rp.RichPanel:
     af_cfg = await dbase.antiflood_get(chat_id) or {}
     g_on = bool(g_cfg.get("enabled"))
     nsfw_on = bool(c_cfg.get("nsfw_on"))
-    wf_on = bool(c_cfg.get("wf_on", True))
+    wf_on = bool(c_cfg.get("wf_on", False))
     af_on = bool(af_cfg.get("limit") or af_cfg.get("timer_count"))
     raid_on = bool(c_cfg.get("raid_mode"))
     ann_on = await dbase.is_announcements_enabled(chat_id)
@@ -411,6 +437,11 @@ async def ui_router_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if data == "source_code":
         await qy.answer()
         await rp.edit_panel(qy, source_code_panel())
+        return
+
+    if data == "ui:owner":
+        await qy.answer()
+        await rp.edit_panel(qy, owner_panel())
         return
 
     if data == "ui:home":

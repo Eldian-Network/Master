@@ -270,6 +270,11 @@ async def _try_send_rich_api(
         raw = await ctx.bot._post("sendRichMessage", payload)  # type: ignore[attr-defined]
         _fails = 0
         return raw
+    except BadRequest as e:
+        # Official Bot API returns 404/BadRequest for sendRichMessage -> disable immediately without wasting retries
+        _fails = _MAX_FAILS
+        log.info("Rich message API unsupported (%s) — using styled HTML panels", e)
+        return None
     except Exception as e:
         _fails += 1
         if _fails <= _MAX_FAILS:
@@ -281,6 +286,41 @@ async def _try_send_rich_api(
                 _MAX_FAILS,
             )
         return None
+
+
+def _sanitize_markup(
+    markup: InlineKeyboardMarkup | None,
+    *,
+    strip_icons: bool = False,
+    plain_only: bool = False,
+    drop_tg_user_urls: bool = False,
+) -> InlineKeyboardMarkup | None:
+    """Build a safe fallback InlineKeyboardMarkup without failing on tg://user?id= or custom emoji icons."""
+    if not isinstance(markup, InlineKeyboardMarkup):
+        return markup
+    rows = []
+    for r in markup.inline_keyboard:
+        new_row = []
+        for b in r:
+            d = b.to_dict()
+            text = d.get("text", "")
+            cb = d.get("callback_data")
+            url = d.get("url")
+            if drop_tg_user_urls and url and str(url).lower().startswith("tg://"):
+                url = None
+                cb = cb or "ui:owner"
+            if plain_only:
+                if url:
+                    new_row.append(InlineKeyboardButton(text=text, url=url))
+                elif cb:
+                    new_row.append(InlineKeyboardButton(text=text, callback_data=cb))
+            else:
+                style = d.get("style")
+                icon = None if strip_icons else d.get("icon_custom_emoji_id")
+                new_row.append(B(text, cb, url=url, style=style, icon=icon, fancy=False))
+        if new_row:
+            rows.append(new_row)
+    return InlineKeyboardMarkup(rows) if rows else None
 
 
 async def send_panel(
@@ -313,6 +353,9 @@ async def send_panel(
         return await ctx.bot.send_message(chat_id, html_text, **kwargs)
     except BadRequest as e:
         err = str(e).lower()
+        log.warning("send_panel primary attempt failed (%s), retrying with fallbacks", e)
+
+        # 1) Strip unsupported private message_effect_id
         if "effect" in err and "message_effect_id" in kwargs:
             kwargs.pop("message_effect_id", None)
             try:
@@ -320,25 +363,47 @@ async def send_panel(
             except BadRequest as e2:
                 e = e2
                 err = str(e).lower()
-        if any(k in err for k in ("emoji", "icon_custom_emoji", "style", "button")):
+
+        # 2) Strip broken reply_parameters if original message vanished
+        if "reply" in err and "reply_parameters" in kwargs:
+            kwargs.pop("reply_parameters", None)
+            try:
+                return await ctx.bot.send_message(chat_id, html_text, **kwargs)
+            except BadRequest as e2:
+                e = e2
+                err = str(e).lower()
+
+        # 3) Sanitize tg://user?id= buttons (Button_user_invalid / Button_url_invalid)
+        if ("button_user" in err or "button_url" in err) and markup is not None:
+            kwargs["reply_markup"] = _sanitize_markup(markup, drop_tg_user_urls=True)
+            try:
+                return await ctx.bot.send_message(chat_id, html_text, **kwargs)
+            except BadRequest as e2:
+                e = e2
+                err = str(e).lower()
+
+        # 4) Strip custom emojis & button icons (keep coloured styles + safe URLs)
+        if any(k in err for k in ("emoji", "icon_custom_emoji", "style", "button", "document", "entity", "parse")):
             cleaned = strip_custom_emojis(html_text)
+            kwargs.pop("message_effect_id", None)
             if markup is not None:
-                kwargs["reply_markup"] = strip_button_icons(markup)
+                kwargs["reply_markup"] = _sanitize_markup(
+                    markup, strip_icons=True, drop_tg_user_urls=True
+                )
             try:
                 return await ctx.bot.send_message(chat_id, cleaned, **kwargs)
-            except BadRequest:
+            except BadRequest as e3:
+                log.warning("send_panel icon-stripped retry failed (%s), trying plain buttons", e3)
                 if markup is not None:
-                    plain_rows = [
-                        [
-                            InlineKeyboardButton(
-                                text=b.text, callback_data=b.callback_data, url=b.url
-                            )
-                            for b in r
-                        ]
-                        for r in markup.inline_keyboard
-                    ]
-                    kwargs["reply_markup"] = InlineKeyboardMarkup(plain_rows)
-                return await ctx.bot.send_message(chat_id, cleaned, **kwargs)
+                    kwargs["reply_markup"] = _sanitize_markup(
+                        markup, plain_only=True, drop_tg_user_urls=True
+                    )
+                try:
+                    return await ctx.bot.send_message(chat_id, cleaned, **kwargs)
+                except BadRequest as e4:
+                    log.warning("send_panel plain-button retry failed (%s), sending text only", e4)
+                    kwargs.pop("reply_markup", None)
+                    return await ctx.bot.send_message(chat_id, cleaned, **kwargs)
         raise
 
 
@@ -362,9 +427,9 @@ async def edit_panel(
         err = str(e).lower()
         if "message is not modified" in err:
             return True
-        if any(k in err for k in ("emoji", "icon_custom_emoji", "style", "button")):
+        if any(k in err for k in ("emoji", "icon_custom_emoji", "style", "button", "entity", "parse")):
             cleaned = strip_custom_emojis(html_text)
-            stripped_kb = strip_button_icons(markup)
+            stripped_kb = _sanitize_markup(markup, strip_icons=True, drop_tg_user_urls=True)
             try:
                 await query.edit_message_text(
                     cleaned,
@@ -374,21 +439,11 @@ async def edit_panel(
                 )
                 return True
             except BadRequest:
-                if markup is not None:
-                    plain_rows = [
-                        [
-                            InlineKeyboardButton(
-                                text=b.text, callback_data=b.callback_data, url=b.url
-                            )
-                            for b in r
-                        ]
-                        for r in markup.inline_keyboard
-                    ]
-                    markup = InlineKeyboardMarkup(plain_rows)
+                plain_kb = _sanitize_markup(markup, plain_only=True, drop_tg_user_urls=True)
                 await query.edit_message_text(
                     cleaned,
                     parse_mode=ParseMode.HTML,
-                    reply_markup=markup,
+                    reply_markup=plain_kb,
                     disable_web_page_preview=disable_web_page_preview,
                 )
                 return True

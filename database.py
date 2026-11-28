@@ -174,7 +174,7 @@ async def detailed_stats() -> dict[str, Any]:
     guardian_on = await guardian.count_documents({"enabled": True})
     pending_dels = await scheduled_deletions.count_documents({})
     nsfw_on = await chat_settings.count_documents({"nsfw_on": True})
-    wf_disabled = await chat_settings.count_documents({"wf_on": False})
+    wf_active = await chat_settings.count_documents({"wf_on": True})
     raid_on = await chat_settings.count_documents({"raid_mode": True})
     af_on = await antiflood.count_documents({"$or": [{"limit": {"$gt": 0}}, {"timer_count": {"$gt": 0}}]})
     nm_on = await nightmode.count_documents({"enabled": True})
@@ -195,7 +195,7 @@ async def detailed_stats() -> dict[str, Any]:
         "guardian_on": guardian_on,
         "pending_deletions": pending_dels,
         "nsfw_on": nsfw_on,
-        "wf_active": max(0, active_groups - wf_disabled),
+        "wf_active": wf_active,
         "raid_on": raid_on,
         "antiflood_on": af_on,
         "nightmode_on": nm_on,

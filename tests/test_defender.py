@@ -362,6 +362,24 @@ class TestModulePureLogic(unittest.TestCase):
         self.assertTrue(callable(words.is_near_word))
         self.assertIn("wordseek", [k for k, *_ in panels.HELP_SECTIONS])
 
+        # All protection filters default OFF when chat has no saved config
+        wf_html, wf_kb = wordfilter._status_panel(-1001, {}).to_html_and_markup()
+        self.assertIn(F("OFF"), wf_html)
+        self.assertEqual(wf_kb.inline_keyboard[0][0].to_dict().get("style"), "success")
+        nsfw_html, _ = nsfw._nsfw_status_panel(-1001, {}).to_html_and_markup()
+        self.assertIn(F("OFF"), nsfw_html)
+        guard_html, _ = guardian._guard_status_panel(-1001, {}).to_html_and_markup()
+        self.assertIn(F("OFF"), guard_html)
+
+        # Owner Rich Panel & tg:// URL button sanitization
+        own_html, own_kb = panels.owner_panel().to_html_and_markup()
+        self.assertIn("tg://user?id=", own_html)
+        self.assertIsNotNone(own_kb)
+        bad_kb = rp.RichPanel(blocks=[rp.row(rp.btn("Owner", url="tg://user?id=123"))]).to_html_and_markup()[1]
+        san = rp._sanitize_markup(bad_kb, drop_tg_user_urls=True)
+        self.assertIsNone(san.inline_keyboard[0][0].url)
+        self.assertEqual(san.inline_keyboard[0][0].callback_data, "ui:owner")
+
 
 class TestResilienceAsync(unittest.IsolatedAsyncioTestCase):
     async def test_rate_limiter_retries_floodwait_and_sheds_overload(self):
@@ -397,6 +415,22 @@ class TestResilienceAsync(unittest.IsolatedAsyncioTestCase):
                 flaky_send, (), {}, "sendChatAction", {"chat_id": -1001234}, None
             )
         self.assertEqual(rl.stats["shed_overload"], 1)
+
+        # BadRequest subclasses NetworkError in PTB and must NEVER be retried
+        from telegram.error import BadRequest
+        rl._inflight = 0
+        bad_calls = 0
+
+        async def bad_send():
+            nonlocal bad_calls
+            bad_calls += 1
+            raise BadRequest("Button_user_invalid")
+
+        with self.assertRaises(BadRequest):
+            await rl.process_request(
+                bad_send, (), {}, "sendMessage", {"chat_id": 12345}, None
+            )
+        self.assertEqual(bad_calls, 1)
 
     def test_broadcast_and_stats_modules(self):
         # Broadcast must stay hidden from help/menu

@@ -218,6 +218,9 @@ class MaxTierRateLimiter(BaseRateLimiter):
                         endpoint, chat_id, secs, attempt + 1, self._max_retries,
                     )
                     await asyncio.sleep(secs + jitter)
+                except (BadRequest, Forbidden, ChatMigrated, Conflict):
+                    # Non-transient Telegram API errors (note: BadRequest subclasses NetworkError in PTB)
+                    raise
                 except (TimedOut, NetworkError) as e:
                     self.stats["network_errors"] += 1
                     if attempt >= self._max_retries:
@@ -304,12 +307,6 @@ async def global_error_handler(update: object, ctx: ContextTypes.DEFAULT_TYPE) -
             log.warning("[error-handler] RetryAfter %.1fs", _retry_seconds(err))
         return
 
-    if isinstance(err, (TimedOut, NetworkError)):
-        if "net" not in _error_log_throttle:
-            _error_log_throttle.set("net", True, ttl=30.0)
-            log.warning("[error-handler] Transient network issue (%s): %s", name, err)
-        return
-
     if isinstance(err, Forbidden):
         msg_l = str(err).lower()
         if any(k in msg_l for k in ("blocked", "kicked", "not a member", "deactivated")):
@@ -345,6 +342,12 @@ async def global_error_handler(update: object, ctx: ContextTypes.DEFAULT_TYPE) -
 
     if isinstance(err, Conflict):
         log.error("[error-handler] Bot token Conflict (another instance is polling!): %s", err)
+        return
+
+    if isinstance(err, (TimedOut, NetworkError)):
+        if "net" not in _error_log_throttle:
+            _error_log_throttle.set("net", True, ttl=30.0)
+            log.warning("[error-handler] Transient network issue (%s): %s", name, err)
         return
 
     # Unexpected exceptions: log traceback (throttled per exception type + message)

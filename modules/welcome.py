@@ -276,6 +276,7 @@ async def setwelcome_cmd(update, ctx):
         )
         return
     await dbase.save_welcome(chat.id, data)
+    await cfg_set(chat.id, welcome_on=True)
     cfg = await cfg_get(chat.id)
     try:
         await send_welcome(ctx, chat, msg.from_user, cfg)
@@ -299,7 +300,7 @@ async def welcome_cmd(update, ctx):
     w = cfg.get("welcome") or DEFAULT_WELCOME
     status = T(
         f"<blockquote><b>Welcome Settings</b>\n"
-        f"• Welcome: {'ON ✅' if cfg.get('welcome_on', True) else 'OFF ❌'}\n"
+        f"• Welcome: {'ON ✅' if cfg.get('welcome_on', False) else 'OFF ❌'}\n"
         f"• Clean welcome: {'ON ✅' if cfg.get('clean_welcome') else 'OFF ❌'}\n"
         f"• Message type: {w.get('type', 'text')}</blockquote>"
     )
@@ -440,7 +441,7 @@ async def botperms_cmd(update, ctx):
 # ───────────────────────── EVENT HANDLERS ─────────────────────────
 async def process_new_member(ctx, chat, user):
     cfg = await cfg_get(chat.id)
-    if not cfg.get("welcome_on", True):
+    if not cfg.get("welcome_on", False):
         return
     if already_processed(ctx, chat.id, user.id, "join"):
         return
