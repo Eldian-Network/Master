@@ -182,9 +182,14 @@ class TestUnauthorizedWordlistAndMatcher(unittest.TestCase):
 
 class TestModulePureLogic(unittest.TestCase):
     def test_guardian_delays(self):
+        self.assertEqual(guardian.MIN_DELAY, 1)
+        self.assertEqual(guardian._parse_delay("10s"), 10)
+        self.assertEqual(guardian._parse_delay("1m30s"), 90)
         self.assertEqual(guardian._parse_delay("5m"), 300)
         self.assertEqual(guardian._parse_delay("2h"), 7200)
         self.assertIsNone(guardian._parse_delay("invalid"))
+        self.assertIn("10s", guardian._fmt_delay(10))
+        self.assertIn("1m 30s", guardian._fmt_delay(90))
         self.assertIn("5 min", guardian._fmt_delay(300))
         self.assertIn("OFF", guardian._fmt_delay(0))
 
@@ -403,12 +408,22 @@ class TestModulePureLogic(unittest.TestCase):
         self.assertTrue(callable(words.is_near_word))
         self.assertIn("wordseek", [k for k, *_ in panels.HELP_SECTIONS])
 
-        # All protection filters default OFF when chat has no saved config
+        # All protection filters default OFF when chat has no saved config + Delete(ON/OFF) + Action(none/warn/mute/ban)
         wf_html, wf_kb = wordfilter._status_panel(-1001, {}).to_html_and_markup()
         self.assertIn(F("OFF"), wf_html)
         self.assertEqual(wf_kb.inline_keyboard[0][0].to_dict().get("style"), "success")
-        nsfw_html, _ = nsfw._nsfw_status_panel(-1001, {}).to_html_and_markup()
+        self.assertEqual(wf_kb.inline_keyboard[0][1].callback_data, "wf:del:-1001")
+        self.assertEqual(wf_kb.inline_keyboard[1][1].callback_data, "wf:act:-1001:warn")
+        self.assertEqual(wordfilter._wf_settings({"wf_delete": False, "wf_action": "ban"}), (False, "ban"))
+
+        nsfw_html, nsfw_kb = nsfw._nsfw_status_panel(-1001, {}).to_html_and_markup()
         self.assertIn(F("OFF"), nsfw_html)
+        self.assertEqual(nsfw_kb.inline_keyboard[0][1].callback_data, "nsfw:deltog:-1001")
+        self.assertEqual(nsfw_kb.inline_keyboard[2][1].callback_data, "nsfw:act:-1001:warn")
+        self.assertEqual(nsfw_kb.inline_keyboard[3][0].callback_data, "nsfw:act:-1001:mute")
+        self.assertEqual(nsfw_kb.inline_keyboard[3][1].callback_data, "nsfw:act:-1001:ban")
+        self.assertEqual(nsfw._nsfw_action_settings({"nsfw_delete": False, "nsfw_action": "mute"}), (False, "mute"))
+
         guard_html, _ = guardian._guard_status_panel(-1001, {}).to_html_and_markup()
         self.assertIn(F("OFF"), guard_html)
 

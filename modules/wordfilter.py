@@ -34,7 +34,8 @@ HELP_TXT = (
     "<b>Commands:</b>\n"
     "• <code>.wf</code> / <code>/wordfilter</code> — open interactive Rich Panel control\n"
     "• <code>.wf on</code> | <code>off</code> — enable / disable filter\n"
-    "• <code>.wf mode delete|warn|mute|ban</code> — action on violation\n"
+    "• <code>.wf delete on|off</code> — toggle deleting offending messages\n"
+    "• <code>.wf mode none|warn|mute|ban</code> — penalty action (+ Delete ON/OFF)\n"
     "• <code>.wf add &lt;word&gt;</code> — add a chat-specific banned word/phrase\n"
     "• <code>.wf del &lt;word&gt;</code> — remove a custom banned word\n"
     "• <code>.wf allow &lt;word&gt;</code> — allowlist a word in this chat\n"
@@ -48,7 +49,18 @@ COMMANDS = [
     ("wf", "Shortcut for /wordfilter"),
 ]
 
-VALID_MODES = ("delete", "warn", "mute", "ban")
+VALID_ACTIONS = ("none", "warn", "mute", "ban")
+VALID_MODES = ("delete", "none", "warn", "mute", "ban")
+
+
+def _wf_settings(cfg: dict) -> tuple[bool, str]:
+    """Return (delete_enabled, penalty_action) with backwards compatibility for legacy wf_mode."""
+    do_delete = bool(cfg.get("wf_delete", True))
+    act = cfg.get("wf_action")
+    if act not in VALID_ACTIONS:
+        legacy = cfg.get("wf_mode", "delete")
+        act = legacy if legacy in ("warn", "mute", "ban") else "none"
+    return do_delete, act
 _NOTICE_TTL = 12
 _cfg_cache: dict[int, tuple[float, dict]] = {}
 _actions: OrderedDict[str, dict] = OrderedDict()
@@ -255,7 +267,7 @@ def _new_token(info: dict) -> str:
 
 def _status_panel(chat_id: int, cfg: dict) -> rp.RichPanel:
     enabled = bool(cfg.get("wf_on", False))
-    mode = cfg.get("wf_mode", "delete")
+    do_delete, action = _wf_settings(cfg)
     disabled_cats = set(cfg.get("wf_disabled_cats") or [])
     custom_cnt = len(cfg.get("wf_custom_words") or [])
     allow_cnt = len(cfg.get("wf_allow_words") or [])
@@ -263,10 +275,13 @@ def _status_panel(chat_id: int, cfg: dict) -> rp.RichPanel:
 
     toggle_label = "Disable Filter" if enabled else "Enable Filter"
     toggle_style = "danger" if enabled else "success"
+    del_label = "Delete: ON" if do_delete else "Delete: OFF"
+    del_style = "success" if do_delete else "danger"
 
     body = (
         f"Status: <b>{'🟢 ON' if enabled else '🔴 OFF'}</b>\n"
-        f"Action Mode: <b>{mode.upper()}</b>\n"
+        f"Delete Message: <b>{'🟢 ON' if do_delete else '🔴 OFF'}</b>\n"
+        f"Action: <b>{action.upper()}</b>\n"
         f"Dictionary Size: <b>{WORD_DB.total_count:,}</b> terms\n"
         f"Active Categories: <b>{len(active_cats)}/{len(WORD_DB.categories)}</b>\n"
         f"Custom Blocked: <b>{custom_cnt}</b> • Allowlist: <b>{allow_cnt}</b>"
@@ -285,14 +300,15 @@ def _status_panel(chat_id: int, cfg: dict) -> rp.RichPanel:
             rp.divider(),
             rp.row(
                 rp.btn(toggle_label, f"wf:toggle:{chat_id}", style=toggle_style, icon=config.ON_ICON),
+                rp.btn(del_label, f"wf:del:{chat_id}", style=del_style),
             ),
             rp.row(
-                rp.btn("Delete", f"wf:mode:{chat_id}:delete", style="success" if mode == "delete" else "primary"),
-                rp.btn("Warn", f"wf:mode:{chat_id}:warn", style="success" if mode == "warn" else "primary"),
+                rp.btn("None", f"wf:act:{chat_id}:none", style="success" if action == "none" else "primary"),
+                rp.btn("Warn", f"wf:act:{chat_id}:warn", style="success" if action == "warn" else "primary"),
             ),
             rp.row(
-                rp.btn("Mute", f"wf:mode:{chat_id}:mute", style="success" if mode == "mute" else "primary"),
-                rp.btn("Ban", f"wf:mode:{chat_id}:ban", style="success" if mode == "ban" else "primary"),
+                rp.btn("Mute", f"wf:act:{chat_id}:mute", style="success" if action == "mute" else "primary"),
+                rp.btn("Ban", f"wf:act:{chat_id}:ban", style="success" if action == "ban" else "primary"),
             ),
             rp.row(rp.btn("Close", "ui:close", style="danger", icon=config.NAV_CLOSE_EMOJI_ID)),
         ]
@@ -343,20 +359,24 @@ async def _wordfilter_watcher(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     matched_term, category = res
-    mode = cfg.get("wf_mode", "delete")
+    do_delete, action = _wf_settings(cfg)
+    deleted = False
+    if do_delete:
+        try:
+            await ctx.bot.delete_message(chat.id, msg.message_id)
+            deleted = True
+        except TelegramError as e:
+            log.debug("[wordfilter] could not delete msg %s in %s: %s", msg.message_id, chat.id, e)
 
-    try:
-        await ctx.bot.delete_message(chat.id, msg.message_id)
-    except TelegramError as e:
-        log.debug("[wordfilter] could not delete msg %s in %s: %s", msg.message_id, chat.id, e)
+    if not deleted and action == "none":
         return
 
     log.info(
-        "[wordfilter] deleted msg=%s user=%s chat=%s cat=%s mode=%s",
-        msg.message_id, user.id, chat.id, category, mode,
+        "[wordfilter] hit msg=%s user=%s chat=%s cat=%s delete=%s action=%s",
+        msg.message_id, user.id, chat.id, category, deleted, action,
     )
 
-    if mode == "delete":
+    if action == "none":
         sent = await rp.send_panel(
             ctx,
             chat.id,
@@ -371,20 +391,21 @@ async def _wordfilter_watcher(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             asyncio.create_task(_auto_delete_later(ctx.bot, chat.id, sent.message_id, _NOTICE_TTL))
         return
 
-    if mode == "warn":
+    if action == "warn":
         warn_limit = int(cfg.get("warn_limit", 3))
         count = await dbase.warn_add(chat.id, user.id, reason=f"Unauthorized text ({category})")
         if count >= warn_limit:
             await dbase.warn_reset(chat.id, user.id)
-            mode = "mute"  # escalate to mute
+            action = "mute"  # escalate to mute
         else:
+            del_note = " Message deleted." if deleted else ""
             sent = await rp.send_panel(
                 ctx,
                 chat.id,
                 rp.quick_panel(
                     "Warning Issued",
                     f"{mention(user.id, user.first_name)} received warning <b>{count}/{warn_limit}</b> "
-                    f"for unauthorized text (<code>{category}</code>).",
+                    f"for unauthorized text (<code>{category}</code>).{del_note}",
                     fallback_emoji="⚠️",
                 ),
             )
@@ -392,7 +413,7 @@ async def _wordfilter_watcher(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 asyncio.create_task(_auto_delete_later(ctx.bot, chat.id, sent.message_id, _NOTICE_TTL))
             return
 
-    if mode == "mute":
+    if action == "mute":
         try:
             await ctx.bot.restrict_chat_member(
                 chat.id,
@@ -401,12 +422,13 @@ async def _wordfilter_watcher(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 until_date=datetime.now(timezone.utc) + timedelta(hours=1),
             )
             tok = _new_token({"chat": chat.id, "user": user.id, "name": user.first_name})
+            del_note = " Message deleted." if deleted else ""
             await rp.send_panel(
                 ctx,
                 chat.id,
                 rp.quick_panel(
                     "User Muted (1h)",
-                    f"{mention(user.id, user.first_name)} was muted for sending unauthorized text (<code>{category}</code>).",
+                    f"{mention(user.id, user.first_name)} was muted for sending unauthorized text (<code>{category}</code>).{del_note}",
                     buttons=[rp.row(rp.btn("Unmute", f"wf:unmute:{tok}", style="primary", icon=config.UNMUTE_ICON))],
                     fallback_emoji="🔇",
                 ),
@@ -415,16 +437,17 @@ async def _wordfilter_watcher(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             log.warning("[wordfilter] mute failed in %s: %s", chat.id, e)
         return
 
-    if mode == "ban":
+    if action == "ban":
         try:
             await ctx.bot.ban_chat_member(chat.id, user.id)
             tok = _new_token({"chat": chat.id, "user": user.id, "name": user.first_name})
+            del_note = " Message deleted." if deleted else ""
             await rp.send_panel(
                 ctx,
                 chat.id,
                 rp.quick_panel(
                     "User Banned",
-                    f"{mention(user.id, user.first_name)} was banned for sending unauthorized text (<code>{category}</code>).",
+                    f"{mention(user.id, user.first_name)} was banned for sending unauthorized text (<code>{category}</code>).{del_note}",
                     buttons=[rp.row(rp.btn("Unban", f"wf:unban:{tok}", style="success"))],
                     fallback_emoji="🔨",
                 ),
@@ -458,13 +481,27 @@ async def wordfilter_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await say(ctx, chat.id, T(f"<blockquote>✅ Unauthorized Text Filter turned <b>{'ON' if on else 'OFF'}</b>.</blockquote>"), reply_to=msg.message_id)
         return
 
-    if sub == "mode":
+    if sub == "delete":
+        val = args[1].lower() if len(args) > 1 else ""
+        if val not in ("on", "off", "yes", "no"):
+            await say(ctx, chat.id, T("<blockquote>Usage: <code>.wf delete on|off</code></blockquote>"), reply_to=msg.message_id)
+            return
+        on = val in ("on", "yes")
+        await _save_cfg(chat.id, wf_delete=on)
+        await say(ctx, chat.id, T(f"<blockquote>✅ WordFilter delete message turned <b>{'ON' if on else 'OFF'}</b>.</blockquote>"), reply_to=msg.message_id)
+        return
+
+    if sub in ("mode", "action"):
         mode = args[1].lower() if len(args) > 1 else ""
         if mode not in VALID_MODES:
-            await say(ctx, chat.id, T("<blockquote>Usage: <code>.wf mode delete|warn|mute|ban</code></blockquote>"), reply_to=msg.message_id)
+            await say(ctx, chat.id, T("<blockquote>Usage: <code>.wf mode none|warn|mute|ban</code> (or <code>.wf delete on|off</code>)</blockquote>"), reply_to=msg.message_id)
             return
-        await _save_cfg(chat.id, wf_mode=mode)
-        await say(ctx, chat.id, T(f"<blockquote>✅ WordFilter action mode set to <b>{mode.upper()}</b>.</blockquote>"), reply_to=msg.message_id)
+        if mode == "delete":
+            await _save_cfg(chat.id, wf_delete=True, wf_action="none", wf_mode="delete")
+            await say(ctx, chat.id, T("<blockquote>✅ WordFilter set to <b>DELETE ON + NONE</b>.</blockquote>"), reply_to=msg.message_id)
+            return
+        await _save_cfg(chat.id, wf_action=mode, wf_mode=mode)
+        await say(ctx, chat.id, T(f"<blockquote>✅ WordFilter action set to <b>{mode.upper()}</b>.</blockquote>"), reply_to=msg.message_id)
         return
 
     if sub == "add" and len(args) > 1:
@@ -555,7 +592,20 @@ async def wordfilter_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await qy.answer(f"WordFilter {'ON' if new_on else 'OFF'}")
         return
 
-    if action == "mode" and len(parts) == 4:
+    if action == "del":
+        chat_id = int(parts[2])
+        if not await is_full_admin(ctx, chat_id, qy.from_user.id):
+            await qy.answer("Only admins can change this.", show_alert=True)
+            return
+        cfg = await _get_cfg(chat_id, fresh=True)
+        do_delete, _ = _wf_settings(cfg)
+        new_del = not do_delete
+        cfg = await _save_cfg(chat_id, wf_delete=new_del)
+        await rp.edit_panel(qy, _status_panel(chat_id, cfg))
+        await qy.answer(f"Delete {'ON' if new_del else 'OFF'}")
+        return
+
+    if action in ("act", "mode") and len(parts) == 4:
         chat_id = int(parts[2])
         mode = parts[3]
         if mode not in VALID_MODES:
@@ -564,9 +614,12 @@ async def wordfilter_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not await is_full_admin(ctx, chat_id, qy.from_user.id):
             await qy.answer("Only admins can change this.", show_alert=True)
             return
-        cfg = await _save_cfg(chat_id, wf_mode=mode)
+        if mode == "delete":
+            cfg = await _save_cfg(chat_id, wf_delete=True, wf_action="none", wf_mode="delete")
+        else:
+            cfg = await _save_cfg(chat_id, wf_action=mode, wf_mode=mode)
         await rp.edit_panel(qy, _status_panel(chat_id, cfg))
-        await qy.answer(f"Mode set to {mode.upper()}")
+        await qy.answer(f"Action set to {mode.upper()}")
         return
 
     if action in ("unmute", "unban"):

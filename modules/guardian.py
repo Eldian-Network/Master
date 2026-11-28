@@ -40,10 +40,10 @@ HELP_TXT = (
     "• Configurable independent timers per chat.\n"
     "• Permit System for trusted users (with Anonymous Admin verification).\n\n"
     "<b>Timer Commands:</b>\n"
-    "• <code>.setdelay 5m</code> — delete <b>both</b> edits &amp; media after 5 min.\n"
-    "• <code>.editdelay 5m</code> — delete <b>only edits</b> after 5 min (media stays).\n"
-    "• <code>.mediadelay 5m</code> — delete <b>only media</b> after 5 min (edits stay).\n"
-    "<i>(range → 1 minute to 6 hours; use <code>off</code> to disable)</i>\n\n"
+    "• <code>.setdelay 30s</code> / <code>.setdelay 5m</code> — delete <b>both</b> edits &amp; media.\n"
+    "• <code>.editdelay 15s</code> / <code>.editdelay 5m</code> — delete <b>only edits</b> (media stays).\n"
+    "• <code>.mediadelay 30s</code> / <code>.mediadelay 5m</code> — delete <b>only media</b> (edits stay).\n"
+    "<i>(range → 1 second to 6 hours, e.g. <code>10s</code>, <code>1m30s</code>, <code>5m</code>, <code>2h</code>; use <code>off</code> to disable)</i>\n\n"
     "<b>Permit &amp; Toggle Commands:</b>\n"
     "• <code>.permit</code> (reply, ID, or @username) — whitelist a user (owner only).\n"
     "• <code>.unpermit</code> (reply, ID, or @username) — remove a user (owner only).\n"
@@ -61,9 +61,10 @@ COMMANDS = [
     ("permitlist", "Show permitted users"),
 ]
 
-MIN_DELAY = 60
+MIN_DELAY = 1
 MAX_DELAY = 6 * 60 * 60
-_DELAY_RE = re.compile(r"^(\d+)\s*([smh])$", re.IGNORECASE)
+_DELAY_FULL_RE = re.compile(r"^(?:\d+\s*[smh])+$", re.IGNORECASE)
+_DELAY_TOKEN_RE = re.compile(r"(\d+)\s*([smh])", re.IGNORECASE)
 _NOTE_LIFETIME = 5
 _OFF_WORDS = {"off", "0", "stop", "disable", "no"}
 
@@ -76,22 +77,30 @@ _scheduled_tasks: dict[tuple[int, int], tuple[float, asyncio.Task]] = {}
 
 
 def _parse_delay(arg: str) -> int | None:
-    m = _DELAY_RE.match((arg or "").strip())
-    if not m:
+    raw = (arg or "").strip()
+    if not raw or not _DELAY_FULL_RE.match(raw):
         return None
-    n, unit = int(m.group(1)), m.group(2).lower()
-    mult = {"s": 1, "m": 60, "h": 3600}[unit]
-    return n * mult
+    mult = {"s": 1, "m": 60, "h": 3600}
+    total = sum(int(n) * mult[u.lower()] for n, u in _DELAY_TOKEN_RE.findall(raw))
+    return total
 
 
 def _fmt_delay(seconds: int) -> str:
     if not seconds or seconds <= 0:
         return "🔴 OFF"
+    if seconds < 60:
+        return f"🟢 {seconds}s"
     if seconds < 3600:
-        return f"🟢 {seconds // 60} min"
-    h = seconds // 3600
-    m = (seconds % 3600) // 60
-    return f"🟢 {h}h {m}m" if m else f"🟢 {h}h"
+        m, s = divmod(seconds, 60)
+        return f"🟢 {m}m {s}s" if s else f"🟢 {m} min"
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    parts = [f"{h}h"]
+    if m:
+        parts.append(f"{m}m")
+    if s:
+        parts.append(f"{s}s")
+    return "🟢 " + " ".join(parts)
 
 
 def _eff_delay(cfg: dict, key: str) -> int:
@@ -197,13 +206,13 @@ async def _apply_delay(ctx: ContextTypes.DEFAULT_TYPE, update: Update, mode: str
         return
 
     usage = {
-        "both": "<code>.setdelay 5m</code>",
-        "edit": "<code>.editdelay 5m</code>",
-        "media": "<code>.mediadelay 5m</code>",
+        "both": "<code>.setdelay 30s</code> or <code>.setdelay 5m</code>",
+        "edit": "<code>.editdelay 15s</code> or <code>.editdelay 5m</code>",
+        "media": "<code>.mediadelay 30s</code> or <code>.mediadelay 5m</code>",
     }[mode]
 
     if not ctx.args:
-        await say(ctx, chat.id, T(f"<blockquote>Usage: {usage} — range 1m to 6h, or <code>off</code></blockquote>"), reply_to=msg.message_id)
+        await say(ctx, chat.id, T(f"<blockquote>Usage: {usage} — range 1s to 6h, or <code>off</code></blockquote>"), reply_to=msg.message_id)
         return
 
     arg = ctx.args[0].lower().strip()
@@ -212,7 +221,7 @@ async def _apply_delay(ctx: ContextTypes.DEFAULT_TYPE, update: Update, mode: str
     else:
         delay = _parse_delay(arg)
         if delay is None or delay < MIN_DELAY or delay > MAX_DELAY:
-            await say(ctx, chat.id, T("<blockquote>❌ Invalid delay — use <code>1m</code> to <code>6h</code> or <code>off</code></blockquote>"), reply_to=msg.message_id)
+            await say(ctx, chat.id, T("<blockquote>❌ Invalid delay — use <code>1s</code> to <code>6h</code> (e.g. <code>10s</code>, <code>1m30s</code>, <code>5m</code>) or <code>off</code></blockquote>"), reply_to=msg.message_id)
             return
 
     cfg = await _cached_guardian_get(chat.id, use_cache=False) or {}

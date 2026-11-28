@@ -84,6 +84,8 @@ HELP_TXT = (
     "<b>Admin commands</b>\n"
     "• <code>/nsfw</code> — open interactive NSFW status panel\n"
     "• <code>/nsfw on</code> | <code>off</code> — enable / disable\n"
+    "• <code>/nsfw delete on|off</code> — toggle deleting explicit media\n"
+    "• <code>/nsfw mode none|warn|mute|ban</code> — penalty action (+ Delete ON/OFF)\n"
     "• <code>/nsfw level low|normal|high</code> — sensitivity\n"
     "• <code>/nsfw safe</code> | <code>safepack</code> (reply) — whitelist\n"
     "• <code>/nsfw ban</code> | <code>banpack</code> (reply) — always delete\n"
@@ -708,9 +710,25 @@ async def _mute_user(ctx: ContextTypes.DEFAULT_TYPE, chat, user) -> bool:
     return True
 
 
-async def _remove(ctx: ContextTypes.DEFAULT_TYPE, chat, msg, desc: dict, user) -> None:
-    if not await _delete(ctx, chat.id, msg.message_id):
-        if _warn_once(("nodel", chat.id)):
+VALID_NSFW_ACTIONS = ("none", "warn", "mute", "ban")
+
+
+def _nsfw_action_settings(cfg: dict) -> tuple[bool, str]:
+    """Return (delete_enabled, penalty_action) for NSFW Guard."""
+    do_delete = bool(cfg.get("nsfw_delete", True))
+    act = cfg.get("nsfw_action", "none")
+    if act not in VALID_NSFW_ACTIONS:
+        act = "none"
+    return do_delete, act
+
+
+async def _remove(ctx: ContextTypes.DEFAULT_TYPE, chat, msg, desc: dict, user, cfg: dict | None = None) -> None:
+    cfg = cfg if cfg is not None else (await _cfg(chat.id) or {})
+    do_delete, act = _nsfw_action_settings(cfg)
+    deleted = False
+    if do_delete:
+        deleted = await _delete(ctx, chat.id, msg.message_id)
+        if not deleted and _warn_once(("nodel", chat.id)):
             await _send_notice(
                 ctx,
                 chat.id,
@@ -720,8 +738,56 @@ async def _remove(ctx: ContextTypes.DEFAULT_TYPE, chat, msg, desc: dict, user) -
                 60,
                 fallback_emoji="⚠️",
             )
+        if deleted:
+            _stats["removed"] += 1
+
+    if act == "warn":
+        warn_limit = int(cfg.get("warn_limit", 3))
+        count = await dbase.warn_add(chat.id, user.id, reason="NSFW media")
+        if count >= warn_limit:
+            await dbase.warn_reset(chat.id, user.id)
+            act = "mute"
+        else:
+            del_note = " Message removed." if deleted else ""
+            await _send_notice(
+                ctx,
+                chat.id,
+                "NSFW Warning Issued",
+                f"{_user_link(user.id, user.first_name)} received warning <b>{count}/{warn_limit}</b> for NSFW media.{del_note}",
+                None,
+                NOTICE_TTL,
+                fallback_emoji="⚠️",
+            )
+            return
+
+    if act == "mute":
+        if await _mute_user(ctx, chat, user):
+            return
+
+    if act == "ban":
+        try:
+            await ctx.bot.ban_chat_member(chat.id, user.id)
+            token = _new_token({"chat": chat.id, "kind": "ban", "user": user.id, "user_name": user.first_name})
+            buttons = [rp.row(rp.btn("Unban", f"nsfw:ub:{token}", style="success"))]
+            del_note = " Message removed." if deleted else ""
+            await _send_notice(
+                ctx,
+                chat.id,
+                "NSFW Auto-Ban",
+                f"{_user_link(user.id, user.first_name)} was banned for sending NSFW media.{del_note}",
+                buttons,
+                0,
+                fallback_emoji="🔨",
+            )
+            return
+        except TelegramError as e:
+            if _warn_once(("ban", chat.id)):
+                log.warning("nsfw: cannot ban in %s: %s", chat.id, e)
+
+    if not deleted:
+        await _gray_alert(ctx, chat, msg, desc, user)
         return
-    _stats["removed"] += 1
+
     if _strike(chat.id, user.id) >= MUTE_STRIKES:
         _strikes.pop((chat.id, user.id), None)
         if await _mute_user(ctx, chat, user):
@@ -792,7 +858,7 @@ async def on_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     level = cfg.get("nsfw_level") or "normal"
     bl = set(cfg.get("nsfw_bl") or [])
     if bl.intersection(tokens):
-        await _remove(ctx, chat, msg, desc, user)
+        await _remove(ctx, chat, msg, desc, user, cfg)
         return
 
     key = f"{desc['uid']}:{level}"
@@ -808,7 +874,7 @@ async def on_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         verdict = cached
 
     if verdict == "nsfw" or (verdict == "gray" and AUTO_DELETE_GRAY):
-        await _remove(ctx, chat, msg, desc, user)
+        await _remove(ctx, chat, msg, desc, user, cfg)
     elif verdict == "gray" and fresh:
         await _gray_alert(ctx, chat, msg, desc, user)
 
@@ -819,18 +885,21 @@ async def on_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 def _nsfw_status_panel(chat_id: int, cfg: dict) -> rp.RichPanel:
     on = bool(cfg.get("nsfw_on"))
     lvl = cfg.get("nsfw_level") or "normal"
+    do_delete, act = _nsfw_action_settings(cfg)
     status_str = "ON ✅" if on else "OFF ❌"
     body = (
-        f"Status: <b>{status_str}</b>\n"
-        f"Level: <b>{lvl}</b>\n"
+        f"Status: <b>{status_str}</b> • Level: <b>{lvl}</b>\n"
+        f"Delete Media: <b>{'🟢 ON' if do_delete else '🔴 OFF'}</b> • Action: <b>{act.upper()}</b>\n"
         f"Safe List: <b>{len(cfg.get('nsfw_wl') or [])}</b> • Ban List: <b>{len(cfg.get('nsfw_bl') or [])}</b>\n"
         f"Model: <b>{'ready ✅' if model_ready() else 'not installed ❌'}</b> • "
         f"Classifier: <b>{clf_state()}</b>\n"
         f"FFmpeg: <b>{'yes ✅' if shutil.which('ffmpeg') else 'no ❌ (thumbnail only)'}</b>\n"
         f"Stats: scanned {_stats['scanned']} • removed {_stats['removed']} • alerts {_stats['gray']} • restored {_stats['restored']}"
     )
-    toggle_label = "Disable NSFW Guard" if on else "Enable NSFW Guard"
+    toggle_label = "Disable NSFW" if on else "Enable NSFW"
     toggle_style = "danger" if on else "success"
+    del_label = "Delete: ON" if do_delete else "Delete: OFF"
+    del_style = "success" if do_delete else "danger"
     return rp.RichPanel(
         blocks=[
             rp.quote("NSFW Guard Control", emoji_id=config.HELP_EMOJI_IDS[1], fallback="🔞"),
@@ -838,11 +907,20 @@ def _nsfw_status_panel(chat_id: int, cfg: dict) -> rp.RichPanel:
             rp.divider(),
             rp.row(
                 rp.btn(toggle_label, f"nsfw:toggle:{chat_id}", style=toggle_style, icon=ON_ICON),
+                rp.btn(del_label, f"nsfw:deltog:{chat_id}", style=del_style),
             ),
             rp.row(
                 rp.btn("Low", f"nsfw:lvl:{chat_id}:low", style="success" if lvl == "low" else "primary"),
                 rp.btn("Normal", f"nsfw:lvl:{chat_id}:normal", style="success" if lvl == "normal" else "primary"),
                 rp.btn("High", f"nsfw:lvl:{chat_id}:high", style="success" if lvl == "high" else "primary"),
+            ),
+            rp.row(
+                rp.btn("None", f"nsfw:act:{chat_id}:none", style="success" if act == "none" else "primary"),
+                rp.btn("Warn", f"nsfw:act:{chat_id}:warn", style="success" if act == "warn" else "primary"),
+            ),
+            rp.row(
+                rp.btn("Mute", f"nsfw:act:{chat_id}:mute", style="success" if act == "mute" else "primary"),
+                rp.btn("Ban", f"nsfw:act:{chat_id}:ban", style="success" if act == "ban" else "primary"),
             ),
             rp.row(rp.btn("Close", "ui:close", style="danger", icon=config.NAV_CLOSE_EMOJI_ID)),
         ]
@@ -899,6 +977,35 @@ async def nsfw_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await qy.answer(f"NSFW Guard {'ON' if new_state else 'OFF'}")
         return
 
+    if action == "deltog":
+        chat_id = int(parts[2])
+        if not await _can_configure(ctx, chat_id, qy.from_user.id):
+            await qy.answer("You need Change Info admin permission.", show_alert=True)
+            return
+        cfg = await _cfg(chat_id, fresh=True)
+        do_del, _ = _nsfw_action_settings(cfg)
+        new_del = not do_del
+        await _cfg_save(chat_id, nsfw_delete=new_del)
+        cfg["nsfw_delete"] = new_del
+        await rp.edit_panel(qy, _nsfw_status_panel(chat_id, cfg))
+        await qy.answer(f"NSFW Delete {'ON' if new_del else 'OFF'}")
+        return
+
+    if action == "act" and len(parts) == 4:
+        chat_id = int(parts[2])
+        act = parts[3]
+        if act not in VALID_NSFW_ACTIONS:
+            await qy.answer()
+            return
+        if not await _can_configure(ctx, chat_id, qy.from_user.id):
+            await qy.answer("You need Change Info admin permission.", show_alert=True)
+            return
+        await _cfg_save(chat_id, nsfw_action=act)
+        cfg = await _cfg(chat_id, fresh=True)
+        await rp.edit_panel(qy, _nsfw_status_panel(chat_id, cfg))
+        await qy.answer(f"NSFW Action set to {act.upper()}")
+        return
+
     if action == "lvl" and len(parts) == 4:
         chat_id = int(parts[2])
         lvl = parts[3]
@@ -937,6 +1044,22 @@ async def nsfw_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "User Unmuted",
             f"{_user_link(info['user'], info.get('user_name'))} was unmuted by {_user_link(qy.from_user.id, qy.from_user.first_name)}.",
             fallback_emoji="🔊",
+        )
+        await rp.edit_panel(qy, panel)
+        return
+
+    if action == "ub":
+        try:
+            await ctx.bot.unban_chat_member(chat_id, info["user"])
+        except TelegramError as e:
+            await qy.answer(f"Could not unban: {e}", show_alert=True)
+            return
+        _pending_actions.pop(token, None)
+        await qy.answer("Unbanned.")
+        panel = rp.quick_panel(
+            "User Unbanned",
+            f"{_user_link(info['user'], info.get('user_name'))} was unbanned by {_user_link(qy.from_user.id, qy.from_user.first_name)}.",
+            fallback_emoji="🔓",
         )
         await rp.edit_panel(qy, panel)
         return
@@ -1024,7 +1147,7 @@ async def nsfw_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     cmd = args[0]
 
-    if cmd in ("on", "off", "level", "clear"):
+    if cmd in ("on", "off", "level", "clear", "delete", "del", "mode", "action"):
         if not await _can_configure(ctx, chat.id, user.id):
             await reply("You need the Change Info admin right for this.")
             return
@@ -1047,6 +1170,25 @@ async def nsfw_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         elif cmd == "clear":
             await _cfg_save(chat.id, nsfw_wl=[], nsfw_bl=[])
             await reply("Safe list and ban list cleared ✅")
+        elif cmd in ("delete", "del"):
+            val = args[1] if len(args) > 1 else ""
+            if val not in ("on", "off", "yes", "no"):
+                await reply("Usage: <code>/nsfw delete on|off</code>")
+                return
+            on = val in ("on", "yes")
+            await _cfg_save(chat.id, nsfw_delete=on)
+            await reply(f"NSFW Delete Media turned <b>{'ON ✅' if on else 'OFF ❌'}</b>")
+        elif cmd in ("mode", "action"):
+            act = args[1] if len(args) > 1 else ""
+            if act == "delete":
+                await _cfg_save(chat.id, nsfw_delete=True, nsfw_action="none")
+                await reply("NSFW mode set to <b>DELETE ON + NONE</b> ✅")
+                return
+            if act not in VALID_NSFW_ACTIONS:
+                await reply("Usage: <code>/nsfw mode none|warn|mute|ban</code> (and <code>/nsfw delete on|off</code>)")
+                return
+            await _cfg_save(chat.id, nsfw_action=act)
+            await reply(f"NSFW penalty action set to <b>{act.upper()}</b> ✅")
         else:
             lvl = args[1] if len(args) > 1 else ""
             if lvl not in LEVEL_ADJ:
