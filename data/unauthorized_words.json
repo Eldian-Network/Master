@@ -7,9 +7,9 @@
     "hinglish_profanity": 1098,
     "hindi_devanagari": 395,
     "nsfw_explicit_text": 546,
-    "scam_phishing_spam": 443,
-    "tos_illegal_fraud": 466,
-    "harassment_threats": 148
+    "scam_spam": 443,
+    "fraud": 466,
+    "threats": 148
   },
   "categories": {
     "english_profanity": [
