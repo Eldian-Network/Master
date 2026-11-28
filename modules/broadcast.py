@@ -1,16 +1,19 @@
-"""Hidden owner-only broadcast (not in help/menu): reply to any message with /broadcast
-(or .broadcast) and it is sent to every active group and user. Dead targets (blocked /
-kicked) are marked inactive in MongoDB so later broadcasts skip them.
+"""Hidden owner-only high-speed broadcast (not in help/menu): reply to any message with /broadcast
+(or .broadcast) and it is forwarded (with original forwarding tag) concurrently to every active
+group and user. Dead targets (blocked / kicked) are bulk-marked inactive in MongoDB.
 
-Optional scope arguments:
-  /broadcast          -> all active groups + users (groups first, then users)
-  /broadcast groups   -> active groups only
-  /broadcast users    -> active users only
+Optional arguments:
+  /broadcast          -> forward to all active groups + users (groups first, then users)
+  /broadcast groups   -> forward to active groups only
+  /broadcast users    -> forward to active users only
+  /broadcast copy     -> optional copy mode (without forwarding tag)
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from contextlib import suppress
 
 from telegram import Update
 from telegram.constants import ParseMode
@@ -25,10 +28,11 @@ from common import T, dual_command, esc, mention, say
 log = logging.getLogger("broadcast")
 
 BROADCAST_OWNER_IDS: set[int] = set(config.OWNERS) | set(config.DEVS) | {config.BOT_OWNER_ID}
-PAUSE = 0.05                 # sleep after every send (flood safety)
-EDIT_EVERY = 50              # refresh the status panel every N targets
-NOFWD_ABORT_STREAK = 5       # abort if this many targets IN A ROW say "can't be forwarded/copied"
-USE_COPY = True              # True = copy_message (keeps buttons via reply_markup, no "Forwarded from" tag)
+CONCURRENCY = 25             # parallel workers paced by MaxTierRateLimiter (~28 req/s Telegram max)
+PROGRESS_INTERVAL = 5.0      # refresh progress panel every N seconds (non-blocking)
+DEAD_BATCH_SIZE = 100        # bulk-update dead targets in MongoDB every N dead hits
+NOFWD_ABORT_STREAK = 8       # abort if this many targets IN A ROW say "can't be forwarded/copied"
+USE_COPY = False             # False = forward_message (keeps original "Forwarded from" tag)
 COMMANDS: list[tuple[str, str]] = []  # hidden -> not in "/" menu, not in help pages
 
 _DEAD_HINTS = (
@@ -59,8 +63,28 @@ def _secs(v) -> float:
     return v.total_seconds() if hasattr(v, "total_seconds") else float(v)
 
 
-async def _send(ctx: ContextTypes.DEFAULT_TYPE, target: int, from_chat: int, msg_id: int, markup=None):
-    if USE_COPY:
+def _fmt_dur(secs: float) -> str:
+    s = max(0, int(secs))
+    h, s = divmod(s, 3600)
+    m, s = divmod(s, 60)
+    if h:
+        return f"{h}h {m}m {s}s"
+    if m:
+        return f"{m}m {s}s"
+    return f"{s}s"
+
+
+async def _send(
+    ctx: ContextTypes.DEFAULT_TYPE,
+    target: int,
+    from_chat: int,
+    msg_id: int,
+    markup=None,
+    *,
+    use_copy: bool | None = None,
+):
+    copy_mode = USE_COPY if use_copy is None else use_copy
+    if copy_mode:
         await ctx.bot.copy_message(target, from_chat, msg_id, reply_markup=markup)
     else:
         await ctx.bot.forward_message(target, from_chat, msg_id)
@@ -73,16 +97,26 @@ async def _forward(
     from_chat: int,
     msg_id: int,
     markup=None,
+    *,
+    use_copy: bool | None = None,
+    flood_state: dict | None = None,
 ) -> str:
     """Send once (retry once on flood-wait). Returns 'ok' | 'fail' | 'dead' | 'nofwd'."""
     for attempt in (1, 2):
+        if flood_state is not None:
+            wait_for = flood_state["until"] - time.monotonic()
+            if wait_for > 0:
+                await asyncio.sleep(min(wait_for, 30.0))
         try:
-            await _send(ctx, target, from_chat, msg_id, markup)
+            await _send(ctx, target, from_chat, msg_id, markup, use_copy=use_copy)
             return "ok"
         except RetryAfter as e:
+            wait_s = _secs(e.retry_after) + 1.0
+            if flood_state is not None:
+                flood_state["until"] = max(flood_state["until"], time.monotonic() + min(wait_s, 30.0))
             if attempt == 2:
                 return "fail"
-            await asyncio.sleep(_secs(e.retry_after) + 1)
+            await asyncio.sleep(min(wait_s, 30.0))
         except BadRequest as e:
             s = str(e).lower()
             if any(h in s for h in _SOURCE_HINTS):
@@ -92,42 +126,49 @@ async def _forward(
                 log.warning("[broadcast] target=%s col=%s nofwd: %s", target, col, e)
                 return "nofwd"
             if any(h in s for h in _DEAD_HINTS):
-                log.warning("[broadcast] target=%s col=%s dead: %s", target, col, e)
-                await dbase.mark_broadcast_dead(col, target)
                 return "dead"
-            log.warning("[broadcast] target=%s col=%s BadRequest: %s", target, col, e)
+            log.debug("[broadcast] target=%s col=%s BadRequest: %s", target, col, e)
             return "fail"
         except ChatMigrated as e:
-            log.warning("[broadcast] %s migrated to %s", target, e.new_chat_id)
-            try:
+            log.info("[broadcast] %s migrated to %s", target, e.new_chat_id)
+            with suppress(Exception):
                 await dbase.migrate_group_id(target, e.new_chat_id)
-            except Exception:
-                pass
             try:
-                await _send(ctx, e.new_chat_id, from_chat, msg_id, markup)
+                await _send(ctx, e.new_chat_id, from_chat, msg_id, markup, use_copy=use_copy)
                 return "ok"
             except TelegramError as e2:
-                log.warning("[broadcast] migrated target %s failed: %s", e.new_chat_id, e2)
+                log.debug("[broadcast] migrated target %s failed: %s", e.new_chat_id, e2)
                 return "fail"
-        except Forbidden as e:
-            log.warning("[broadcast] target=%s col=%s forbidden: %s", target, col, e)
-            await dbase.mark_broadcast_dead(col, target)
+        except Forbidden:
             return "dead"
         except TelegramError as e:
-            log.warning("[broadcast] %s failed: %s", target, e)
+            log.debug("[broadcast] %s failed: %s", target, e)
             return "fail"
     return "fail"
 
 
-def _progress_panel(done: int, total: int, sent: int, failed: int, dead: int) -> rp.RichPanel:
+def _progress_panel(
+    done: int,
+    total: int,
+    sent: int,
+    failed: int,
+    dead: int,
+    *,
+    speed: float = 0.0,
+    elapsed: float = 0.0,
+    use_copy: bool = USE_COPY,
+) -> rp.RichPanel:
     pct = int((done / total) * 100) if total else 0
+    mode_lbl = "Copy" if use_copy else "Forward (with tag)"
+    speed_line = f"\n• Speed: <code>{speed:.1f} msg/s</code> • Elapsed: <code>{_fmt_dur(elapsed)}</code>" if elapsed > 0 else ""
     return rp.RichPanel(
         blocks=[
             rp.quote("Broadcasting...", emoji_id=config.MAIN_COMMANDS_EMOJI_ID, fallback="📡"),
             rp.para(
+                f"• Mode: <b>{mode_lbl}</b> • Workers: <code>{CONCURRENCY}</code>\n"
                 f"• Processed: <code>{done}/{total}</code> (<b>{pct}%</b>)\n"
                 f"• Sent: <code>{sent}</code> • Failed: <code>{failed}</code>\n"
-                f"• Marked Inactive: <code>{dead}</code>"
+                f"• Marked Inactive: <code>{dead}</code>{speed_line}"
             ),
             rp.divider(),
             rp.row(rp.btn("Cancel Broadcast", "bcast:cancel", style="danger", icon=config.NAV_CLOSE_EMOJI_ID)),
@@ -143,14 +184,22 @@ def _final_panel(
     failed: int,
     dead: int,
     reason: str | None = None,
+    *,
+    elapsed: float = 0.0,
+    use_copy: bool = USE_COPY,
 ) -> rp.RichPanel:
     head = "Broadcast Stopped ❌" if reason else "Broadcast Complete ✅"
+    mode_lbl = "Copy" if use_copy else "Forward (with tag)"
     body = (
+        f"• Mode: <b>{mode_lbl}</b>\n"
         f"• Processed: <code>{done}/{total}</code>\n"
         f"• Sent: <code>{sent}</code>\n"
         f"• Failed: <code>{failed}</code>\n"
         f"• Marked Inactive: <code>{dead}</code>"
     )
+    if elapsed > 0:
+        avg = done / max(elapsed, 0.1)
+        body += f"\n• Time: <code>{_fmt_dur(elapsed)}</code> (<code>{avg:.1f} msg/s</code>)"
     if reason:
         body += f"\n• Reason: <code>{esc(reason)}</code>"
     body += f"\n\nBy {mention(owner)}"
@@ -190,42 +239,116 @@ async def _run(
     msg_id: int,
     targets: list[tuple[str, int]],
     markup=None,
+    *,
+    use_copy: bool = USE_COPY,
 ):
-    """Background worker: loops over targets, reports progress, shows final stats."""
-    total, done, sent, failed, dead = len(targets), 0, 0, 0, 0
-    streak = 0
+    """High-speed concurrent broadcast worker pool with bulk DB dead-marking and live stats."""
+    total = len(targets)
+    done = sent = failed = dead = streak = 0
     reason: str | None = None
-    try:
-        for col, tid in targets:
+    abort_err: str | None = None
+    started_at = time.monotonic()
+    flood_state = {"until": 0.0}
+
+    dead_buf: dict[str, list[int]] = {"chats": [], "users": []}
+    idx = 0
+    stop_event = asyncio.Event()
+
+    async def flush_dead(force: bool = False):
+        for col in ("chats", "users"):
+            if dead_buf[col] and (force or len(dead_buf[col]) >= DEAD_BATCH_SIZE):
+                batch = dead_buf[col][:]
+                dead_buf[col].clear()
+                with suppress(Exception):
+                    await dbase.mark_broadcast_dead_bulk(col, batch)
+
+    async def worker():
+        nonlocal idx, done, sent, failed, dead, streak, abort_err
+        while not stop_event.is_set():
             if ctx.application.bot_data.get("broadcast_cancel"):
-                reason = "cancelled by owner"
-                break
-            res = await _forward(ctx, tid, col, from_chat, msg_id, markup)
+                stop_event.set()
+                return
+            if idx >= total:
+                return
+            my_idx = idx
+            idx += 1
+            col, tid = targets[my_idx]
+            try:
+                res = await _forward(
+                    ctx,
+                    tid,
+                    col,
+                    from_chat,
+                    msg_id,
+                    markup,
+                    use_copy=use_copy,
+                    flood_state=flood_state,
+                )
+            except _Abort as e:
+                abort_err = str(e)
+                stop_event.set()
+                return
+
             done += 1
             if res == "ok":
                 sent += 1
                 streak = 0
             else:
                 failed += 1
-                dead += int(res == "dead")
+                if res == "dead":
+                    dead += 1
+                    dead_buf.setdefault(col, []).append(tid)
+                    if len(dead_buf[col]) >= DEAD_BATCH_SIZE:
+                        await flush_dead(force=False)
                 streak = streak + 1 if res == "nofwd" else 0
                 if streak >= NOFWD_ABORT_STREAK:
-                    raise _Abort(
-                        f"message can't be forwarded/copied ({NOFWD_ABORT_STREAK} targets in a row)"
+                    abort_err = f"message can't be forwarded/copied ({NOFWD_ABORT_STREAK} targets in a row)"
+                    stop_event.set()
+                    return
+
+    async def progress_reporter():
+        last_done = -1
+        while not stop_event.is_set():
+            await asyncio.sleep(PROGRESS_INTERVAL)
+            if stop_event.is_set():
+                break
+            if done != last_done:
+                last_done = done
+                el = time.monotonic() - started_at
+                spd = done / max(el, 0.1)
+                with suppress(Exception):
+                    await _edit_status(
+                        ctx,
+                        status,
+                        _progress_panel(done, total, sent, failed, dead, speed=spd, elapsed=el, use_copy=use_copy),
                     )
-            await asyncio.sleep(PAUSE)
-            if done % EDIT_EVERY == 0:
-                await _edit_status(ctx, status, _progress_panel(done, total, sent, failed, dead))
-    except _Abort as e:
-        reason = str(e)
+
+    reporter = asyncio.create_task(progress_reporter(), name="bcast_progress")
+    try:
+        n_workers = min(CONCURRENCY, max(1, total))
+        await asyncio.gather(*(worker() for _ in range(n_workers)))
+        if abort_err:
+            reason = abort_err
+        elif ctx.application.bot_data.get("broadcast_cancel"):
+            reason = "cancelled by owner"
     except Exception:
         log.exception("[broadcast] crashed")
         reason = "unexpected error, check logs"
     finally:
+        stop_event.set()
+        reporter.cancel()
+        with suppress(asyncio.CancelledError):
+            await reporter
+        await flush_dead(force=True)
         ctx.application.bot_data["broadcast_running"] = False
         ctx.application.bot_data["broadcast_cancel"] = False
 
-    await _edit_status(ctx, status, _final_panel(owner, done, total, sent, failed, dead, reason))
+    elapsed = time.monotonic() - started_at
+    await _edit_status(
+        ctx,
+        status,
+        _final_panel(owner, done, total, sent, failed, dead, reason, elapsed=elapsed, use_copy=use_copy),
+    )
 
 
 async def broadcast_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -253,7 +376,11 @@ async def broadcast_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    scope = (ctx.args[0].lower() if ctx.args else "all")
+    args_low = [a.lower() for a in (ctx.args or [])]
+    use_copy = "copy" in args_low or "-c" in args_low
+    scope_args = [a for a in args_low if a not in ("copy", "-c", "forward", "fwd", "-f")]
+    scope = scope_args[0] if scope_args else "all"
+
     targets: list[tuple[str, int]] = []
     if scope in ("all", "groups", "chats", "-g"):
         chats = await dbase.get_broadcast_chats()
@@ -272,11 +399,11 @@ async def broadcast_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     status = await rp.send_panel(
         ctx,
         chat.id,
-        _progress_panel(0, len(targets), 0, 0, 0),
+        _progress_panel(0, len(targets), 0, 0, 0, use_copy=use_copy),
         reply_to=msg.message_id,
     )
     ctx.application.create_task(
-        _run(ctx, status, user, chat.id, src.message_id, targets, src.reply_markup)
+        _run(ctx, status, user, chat.id, src.message_id, targets, src.reply_markup, use_copy=use_copy)
     )
 
 

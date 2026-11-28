@@ -545,9 +545,11 @@ class TestResilienceAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bad_calls, 1)
 
     def test_broadcast_and_stats_modules(self):
-        # Broadcast must stay hidden from help/menu
+        # Broadcast must stay hidden from help/menu, default to forward (with tag), and run concurrently
         self.assertEqual(broadcast.COMMANDS, [])
         self.assertIn(config.BOT_OWNER_ID, broadcast.BROADCAST_OWNER_IDS)
+        self.assertFalse(broadcast.USE_COPY)
+        self.assertGreaterEqual(broadcast.CONCURRENCY, 20)
 
         class _FakeUser:
             id = 42

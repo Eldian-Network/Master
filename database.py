@@ -227,14 +227,22 @@ async def detailed_stats() -> dict[str, Any]:
 # ───────────────────────── BROADCAST TARGETS ─────────────────────────
 async def get_broadcast_chats() -> list[int]:
     _ensure_db()
-    docs = await groups.find({"active": {"$ne": False}}, {"chat_id": 1}).to_list(length=50000)
-    return [int(d["chat_id"]) for d in docs]
+    out: list[int] = []
+    async for d in groups.find({"active": {"$ne": False}}, {"chat_id": 1}, batch_size=5000):
+        cid = d.get("chat_id")
+        if cid is not None:
+            out.append(int(cid))
+    return out
 
 
 async def get_broadcast_users() -> list[int]:
     _ensure_db()
-    docs = await users.find({"active": {"$ne": False}}, {"user_id": 1}).to_list(length=100000)
-    return [int(d["user_id"]) for d in docs]
+    out: list[int] = []
+    async for d in users.find({"active": {"$ne": False}}, {"user_id": 1}, batch_size=5000):
+        uid = d.get("user_id")
+        if uid is not None:
+            out.append(int(uid))
+    return out
 
 
 async def mark_broadcast_dead(col: str, target_id: int) -> None:
@@ -248,6 +256,24 @@ async def mark_broadcast_dead(col: str, target_id: int) -> None:
         await users.update_one(
             {"user_id": int(target_id)},
             {"$set": {"active": False, "dead_at": time.time()}},
+        )
+
+
+async def mark_broadcast_dead_bulk(col: str, target_ids: list[int]) -> None:
+    if not target_ids:
+        return
+    _ensure_db()
+    now = time.time()
+    ids = [int(x) for x in target_ids]
+    if col in ("chats", "groups"):
+        await groups.update_many(
+            {"chat_id": {"$in": ids}},
+            {"$set": {"active": False, "dead_at": now}},
+        )
+    elif col == "users":
+        await users.update_many(
+            {"user_id": {"$in": ids}},
+            {"$set": {"active": False, "dead_at": now}},
         )
 
 
