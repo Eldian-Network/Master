@@ -575,8 +575,19 @@ class TestResilienceAsync(unittest.IsolatedAsyncioTestCase):
 
         prog_html, prog_kb = broadcast._progress_panel(50, 200, 48, 2, 1).to_html_and_markup()
         self.assertIn("50/200", prog_html)
+        self.assertIn("/stopbcast", prog_html)
         self.assertIsNotNone(prog_kb)
         self.assertEqual(prog_kb.inline_keyboard[0][0].callback_data, "bcast:cancel")
+
+        # Verify _trigger_stop sets cancel flag & stop_event immediately
+        import asyncio
+        from types import SimpleNamespace
+        ev = asyncio.Event()
+        fake_app = SimpleNamespace(bot_data={"broadcast_running": True, "broadcast_stop_event": ev})
+        self.assertTrue(broadcast._trigger_stop(fake_app))
+        self.assertTrue(fake_app.bot_data["broadcast_cancel"])
+        self.assertTrue(ev.is_set())
+        self.assertFalse(broadcast._trigger_stop(SimpleNamespace(bot_data={})))
 
         fin_html, fin_kb = broadcast._final_panel(_FakeUser(), 200, 200, 195, 5, 3, removed_total=3).to_html_and_markup()
         self.assertIn("195", fin_html)

@@ -40,6 +40,7 @@ USE_COPY = False             # False = forward_message (keeps original "Forwarde
 COMMANDS: list[tuple[str, str]] = []  # hidden -> not in "/" menu, not in help pages
 
 _PENDING: OrderedDict[str, dict] = OrderedDict()
+_BCAST_START_LOCK = asyncio.Lock()
 
 _DEAD_HINTS = (
     "chat not found",
@@ -173,6 +174,20 @@ async def _send(
         await ctx.bot.forward_message(target, from_chat, msg_id, rate_limit_args=rl_args)
 
 
+async def _sleep_or_stop(stop_event: asyncio.Event | None, secs: float) -> bool:
+    """Sleep up to `secs`, returning True immediately if `stop_event` is triggered."""
+    if secs <= 0:
+        return bool(stop_event and stop_event.is_set())
+    if stop_event is None:
+        await asyncio.sleep(secs)
+        return False
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=secs)
+        return True
+    except asyncio.TimeoutError:
+        return stop_event.is_set()
+
+
 async def _forward(
     ctx: ContextTypes.DEFAULT_TYPE,
     target: int,
@@ -184,15 +199,21 @@ async def _forward(
     use_copy: bool | None = None,
     flood_state: dict | None = None,
     pacer: _BroadcastPacer | None = None,
+    stop_event: asyncio.Event | None = None,
 ) -> str:
-    """Send once (retry once on flood-wait). Returns 'ok' | 'fail' | 'dead' | 'nofwd'."""
+    """Send once (retry once on flood-wait). Returns 'ok' | 'fail' | 'dead' | 'nofwd' | 'cancelled'."""
     for attempt in (1, 2):
+        if stop_event is not None and stop_event.is_set():
+            return "cancelled"
         if flood_state is not None:
             wait_for = flood_state["until"] - time.monotonic()
             if wait_for > 0:
-                await asyncio.sleep(min(wait_for, 30.0))
+                if await _sleep_or_stop(stop_event, min(wait_for, 30.0)):
+                    return "cancelled"
         if pacer is not None:
             await pacer.acquire()
+            if stop_event is not None and stop_event.is_set():
+                return "cancelled"
         try:
             await _send(ctx, target, from_chat, msg_id, markup, use_copy=use_copy)
             return "ok"
@@ -202,7 +223,8 @@ async def _forward(
                 flood_state["until"] = max(flood_state["until"], time.monotonic() + min(wait_s, 30.0))
             if attempt == 2:
                 return "fail"
-            await asyncio.sleep(min(wait_s, 30.0))
+            if await _sleep_or_stop(stop_event, min(wait_s, 30.0)):
+                return "cancelled"
         except BadRequest as e:
             s = str(e).lower()
             if any(h in s for h in _SOURCE_HINTS):
@@ -255,7 +277,8 @@ def _progress_panel(
                 f"• Mode: <b>{mode_lbl}</b> • Workers: <code>{CONCURRENCY}</code>\n"
                 f"• Processed: <code>{done:,}/{total:,}</code> (<b>{pct}%</b>)\n"
                 f"• Sent: <code>{sent:,}</code> • Failed: <code>{failed:,}</code>\n"
-                f"• Removed Inactive: <code>{dead:,}</code>{speed_line}"
+                f"• Removed Inactive: <code>{dead:,}</code>{speed_line}\n"
+                f"• Fallback Stop: <code>/stopbcast</code>"
             ),
             rp.divider(),
             rp.row(rp.btn("Cancel Broadcast", "bcast:cancel", style="danger", icon=config.NAV_CLOSE_EMOJI_ID)),
@@ -345,6 +368,7 @@ async def _run(
     dead_buf: dict[str, list[int]] = {"chats": [], "users": []}
     idx = 0
     stop_event = asyncio.Event()
+    ctx.application.bot_data["broadcast_stop_event"] = stop_event
 
     async def flush_dead(force: bool = False):
         nonlocal removed_db
@@ -377,10 +401,14 @@ async def _run(
                     use_copy=use_copy,
                     flood_state=flood_state,
                     pacer=pacer,
+                    stop_event=stop_event,
                 )
             except _Abort as e:
                 abort_err = str(e)
                 stop_event.set()
+                return
+
+            if res == "cancelled":
                 return
 
             done += 1
@@ -450,6 +478,8 @@ async def _run(
             removed_db += purged.get("users", 0) + purged.get("groups", 0)
         ctx.application.bot_data["broadcast_running"] = False
         ctx.application.bot_data["broadcast_cancel"] = False
+        ctx.application.bot_data.pop("broadcast_stop_event", None)
+        ctx.application.bot_data.pop("broadcast_task", None)
 
     elapsed = time.monotonic() - started_at
     await _edit_status(
@@ -482,6 +512,92 @@ async def _load_targets(scope: str) -> list[tuple[str, int]]:
     return targets
 
 
+def _trigger_stop(app) -> bool:
+    """Signal the active broadcast to stop immediately. Returns True if a broadcast was running."""
+    if not app.bot_data.get("broadcast_running"):
+        return False
+    app.bot_data["broadcast_cancel"] = True
+    ev = app.bot_data.get("broadcast_stop_event")
+    if isinstance(ev, asyncio.Event):
+        ev.set()
+    return True
+
+
+async def _start_exclusive_broadcast(
+    ctx: ContextTypes.DEFAULT_TYPE,
+    *,
+    owner,
+    from_chat: int,
+    src_msg_id: int,
+    markup,
+    scope: str,
+    use_copy: bool,
+    status_sender,
+) -> tuple[bool, str]:
+    """Atomically reserve the single broadcast slot, load targets, and launch `_run`.
+
+    Returns `(started, error_message)`.
+    """
+    async with _BCAST_START_LOCK:
+        if ctx.application.bot_data.get("broadcast_running"):
+            return False, "A broadcast is already running — wait for it to finish or send /stopbcast."
+        ctx.application.bot_data["broadcast_running"] = True
+        ctx.application.bot_data["broadcast_cancel"] = False
+        _PENDING.clear()
+
+    try:
+        targets = await _load_targets(scope)
+        if not targets:
+            ctx.application.bot_data["broadcast_running"] = False
+            return False, "No active targets found for the selected scope."
+        status = await status_sender(len(targets))
+        task = ctx.application.create_task(
+            _run(
+                ctx,
+                status,
+                owner,
+                from_chat,
+                src_msg_id,
+                targets,
+                markup,
+                use_copy=use_copy,
+                scope=scope,
+            )
+        )
+        ctx.application.bot_data["broadcast_task"] = task
+        return True, ""
+    except Exception:
+        ctx.application.bot_data["broadcast_running"] = False
+        ctx.application.bot_data["broadcast_cancel"] = False
+        raise
+
+
+async def stopbcast_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Owner-only /stopbcast (.stopbcast) fallback command to stop an ongoing broadcast immediately."""
+    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    if not msg or not chat or not user or user.id not in BROADCAST_OWNER_IDS:
+        return
+    if _trigger_stop(ctx.application):
+        await rp.send_panel(
+            ctx,
+            chat.id,
+            rp.quick_panel(
+                "Stopping Broadcast",
+                "🛑 Stop signal sent to the ongoing broadcast.\n"
+                "Workers will halt immediately and flush removed inactive DB targets.",
+                fallback_emoji="🔥",
+            ),
+            reply_to=msg.message_id,
+        )
+    else:
+        await rp.send_panel(
+            ctx,
+            chat.id,
+            rp.quick_panel("No Active Broadcast", "There is no broadcast currently running.", fallback_emoji="ℹ️"),
+            reply_to=msg.message_id,
+        )
+
+
 async def broadcast_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
     # 1) owner check — silently ignore everyone else
@@ -499,18 +615,23 @@ async def broadcast_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "• <b>Groups Only</b>\n"
                 "• <b>Users Only</b>\n"
                 "• <b>Both (Groups + Users)</b>\n\n"
-                "Tip: add <code>copy</code> (<code>/broadcast copy</code>) to send without the forwarding tag.",
+                "• Stop anytime with <code>/stopbcast</code>\n"
+                "• Tip: add <code>copy</code> (<code>/broadcast copy</code>) to send without the forwarding tag.",
                 fallback_emoji="📡",
             ),
             reply_to=msg.message_id,
         )
         return
-    # 3) one broadcast at a time
+    # 3) strictly one broadcast at a time
     if ctx.application.bot_data.get("broadcast_running"):
         await rp.send_panel(
             ctx,
             chat.id,
-            rp.quick_panel("Broadcast Active", "A broadcast is already running — wait for it to finish or cancel it.", fallback_emoji="⚠️"),
+            rp.quick_panel(
+                "Broadcast Already Running",
+                "Only one broadcast can run at a time.\nUse <code>/stopbcast</code> to stop the ongoing broadcast.",
+                fallback_emoji="⚠️",
+            ),
             reply_to=msg.message_id,
         )
         return
@@ -519,25 +640,36 @@ async def broadcast_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     use_copy = "copy" in args_low or "-c" in args_low
     scope_args = [a for a in args_low if a not in ("copy", "-c", "forward", "fwd", "-f")]
 
-    # If an explicit scope arg is supplied, launch immediately; otherwise open the Rich Panel selector!
+    # If an explicit scope arg is supplied, launch exclusively; otherwise open the Rich Panel selector!
     if scope_args and scope_args[0] in ("all", "both", "groups", "chats", "-g", "users", "-u"):
         raw_scope = scope_args[0]
         scope = "all" if raw_scope == "both" else ("groups" if raw_scope in ("groups", "chats", "-g") else ("users" if raw_scope in ("users", "-u") else "all"))
-        targets = await _load_targets(scope)
-        if not targets:
-            await say(ctx, chat.id, T("<blockquote>No active users or chats found.</blockquote>"), reply_to=msg.message_id)
-            return
-        ctx.application.bot_data["broadcast_running"] = True
-        ctx.application.bot_data["broadcast_cancel"] = False
-        status = await rp.send_panel(
+
+        async def _send_initial(total_cnt: int):
+            return await rp.send_panel(
+                ctx,
+                chat.id,
+                _progress_panel(0, total_cnt, 0, 0, 0, use_copy=use_copy, scope=scope),
+                reply_to=msg.message_id,
+            )
+
+        ok, err = await _start_exclusive_broadcast(
             ctx,
-            chat.id,
-            _progress_panel(0, len(targets), 0, 0, 0, use_copy=use_copy, scope=scope),
-            reply_to=msg.message_id,
+            owner=user,
+            from_chat=chat.id,
+            src_msg_id=src.message_id,
+            markup=src.reply_markup,
+            scope=scope,
+            use_copy=use_copy,
+            status_sender=_send_initial,
         )
-        ctx.application.create_task(
-            _run(ctx, status, user, chat.id, src.message_id, targets, src.reply_markup, use_copy=use_copy, scope=scope)
-        )
+        if not ok:
+            await rp.send_panel(
+                ctx,
+                chat.id,
+                rp.quick_panel("Broadcast Skipped", esc(err), fallback_emoji="⚠️"),
+                reply_to=msg.message_id,
+            )
         return
 
     # Open interactive Rich Panel selector (Groups Only / Users Only / Both)
@@ -575,8 +707,10 @@ async def broadcast_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     data = qy.data
     if data == "bcast:cancel":
-        ctx.application.bot_data["broadcast_cancel"] = True
-        await qy.answer("Stopping broadcast...")
+        if _trigger_stop(ctx.application):
+            await qy.answer("Stopping broadcast...")
+        else:
+            await qy.answer("No active broadcast.")
         return
 
     parts = data.split(":")
@@ -591,43 +725,39 @@ async def broadcast_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if len(parts) == 4 and parts[1] == "go":
         tok, scope = parts[2], parts[3]
-        info = _PENDING.pop(tok, None)
+        info = _PENDING.get(tok)
         if not info:
             await qy.answer("This broadcast menu has expired. Run /broadcast again.", show_alert=True)
             return
         if ctx.application.bot_data.get("broadcast_running"):
-            await qy.answer("A broadcast is already running!", show_alert=True)
+            await qy.answer("Only one broadcast can run at once! Use /stopbcast to stop it.", show_alert=True)
             return
 
-        await qy.answer(f"Starting broadcast ({_scope_label(scope)})...")
-        targets = await _load_targets(scope)
-        if not targets:
+        use_copy = bool(info.get("use_copy", USE_COPY))
+
+        async def _edit_initial(total_cnt: int):
             await rp.edit_panel(
                 qy,
-                rp.quick_panel("Broadcast Skipped", "No active targets found for the selected scope.", fallback_emoji="⚠️"),
+                _progress_panel(0, total_cnt, 0, 0, 0, use_copy=use_copy, scope=scope),
             )
-            return
+            return qy.message
 
-        ctx.application.bot_data["broadcast_running"] = True
-        ctx.application.bot_data["broadcast_cancel"] = False
-        use_copy = bool(info.get("use_copy", USE_COPY))
-        await rp.edit_panel(
-            qy,
-            _progress_panel(0, len(targets), 0, 0, 0, use_copy=use_copy, scope=scope),
+        await qy.answer(f"Starting broadcast ({_scope_label(scope)})...")
+        ok, err = await _start_exclusive_broadcast(
+            ctx,
+            owner=qy.from_user,
+            from_chat=info["from_chat"],
+            src_msg_id=info["src_msg_id"],
+            markup=info.get("markup"),
+            scope=scope,
+            use_copy=use_copy,
+            status_sender=_edit_initial,
         )
-        ctx.application.create_task(
-            _run(
-                ctx,
-                qy.message,
-                qy.from_user,
-                info["from_chat"],
-                info["src_msg_id"],
-                targets,
-                info.get("markup"),
-                use_copy=use_copy,
-                scope=scope,
+        if not ok:
+            await rp.edit_panel(
+                qy,
+                rp.quick_panel("Broadcast Skipped", esc(err), fallback_emoji="⚠️"),
             )
-        )
         return
 
     await qy.answer()
@@ -635,4 +765,5 @@ async def broadcast_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 def register(app):
     dual_command(app, "broadcast", broadcast_cmd, group_only=False)
+    dual_command(app, ["stopbcast", "cancelbroadcast"], stopbcast_cmd, group_only=False)
     app.add_handler(CallbackQueryHandler(broadcast_cb, pattern=r"^bcast:"))
