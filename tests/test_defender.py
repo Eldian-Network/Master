@@ -468,8 +468,13 @@ class TestModulePureLogic(unittest.TestCase):
             self.assertEqual(det["blocks"][0]["type"], "blockquote")
         self.assertEqual(updatepost.COMMANDS, [])
 
-        # Backup one-go mongodump + MTProto 2 GB capability + /start reaction & animation + fun BASE_URL
+        # Backup one-go mongodump + MTProto 2 GB capability + /start reaction & animation + fun APIs
         self.assertEqual(fun.BASE_URL, "https://api.waifu.pics")
+        self.assertEqual(fun.NEKOSBEST_API, "https://nekos.best/api/v2/")
+        self.assertEqual(fun.OTAKUGIFS_API, "https://api.otakugifs.xyz/gif?reaction=")
+        self.assertIn("cuddle", fun.TARGETED)
+        self.assertIn("bonk", fun.TARGETED)
+        self.assertIn("smile", fun.SOLO)
         self.assertTrue(config.FORWARD_DM_TO_OWNER)
         self.assertLessEqual(backup.MAX_UPLOAD_BYTES, 50 * 1024 * 1024)
         self.assertEqual(backup.MTPROTO_MAX_BYTES, 2000 * 1024 * 1024)
