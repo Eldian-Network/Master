@@ -461,7 +461,12 @@ async def send_rich(
 # ───────────────────────── SAFE SEND HELPER ─────────────────────────
 def private_effect_kwargs(chat_id: int) -> dict[str, Any]:
     """Attach message_effect_id automatically on every private DM reply (chat_id > 0)."""
-    if chat_id > 0 and config.PRIVATE_MESSAGE_EFFECT_ID:
+    if (
+        isinstance(chat_id, int)
+        and not isinstance(chat_id, bool)
+        and chat_id > 0
+        and config.PRIVATE_MESSAGE_EFFECT_ID
+    ):
         return {"message_effect_id": config.PRIVATE_MESSAGE_EFFECT_ID}
     return {}
 
