@@ -5,16 +5,17 @@ import asyncio
 import html
 import logging
 import time
+from contextlib import suppress
 
-from telegram import Update
-from telegram.constants import ChatMemberStatus, ChatType
-from telegram.error import TelegramError
+from telegram import ReactionTypeEmoji, Update
+from telegram.constants import ChatMemberStatus, ChatType, ParseMode
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import CallbackQueryHandler, ContextTypes
 
 import config
 import database as dbase
 import rich_panel as rp
-from common import dual_command, esc, is_bot_owner, is_dev, is_full_admin, mention
+from common import T, dual_command, esc, is_bot_owner, is_dev, is_full_admin, mention, strip_custom_emojis
 from modules import (
     admin,
     announcements,
@@ -47,6 +48,15 @@ from modules import (
 log = logging.getLogger("panels")
 
 _STARTED_AT = time.time()
+
+START_REACTION_EMOJI = "🍓"
+START_GREET_EMOJI_ID = "5219672809936006424"
+START_SEQUENCE_EMOJIS: tuple[tuple[str, str], ...] = (
+    ("6170217276621465566", "✨"),
+    ("5260567255145539253", "💫"),
+    ("5411439857002113489", "🌸"),
+)
+START_EMOJI_DELAY: float = 0.6
 
 # Complete Help Directory using MODULE_EMOJI + HELP_EMOJI_IDS
 HELP_SECTIONS: list[tuple[str, str, str, str]] = [
@@ -393,6 +403,37 @@ def group_start_panel(ctx: ContextTypes.DEFAULT_TYPE, user, *, start_param: str 
     )
 
 
+async def _send_html_safe(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, html_text: str):
+    """Send HTML text with <tg-emoji>, gracefully stripping custom emoji tags if unsupported."""
+    try:
+        return await ctx.bot.send_message(chat_id, html_text, parse_mode=ParseMode.HTML)
+    except BadRequest as e:
+        if "emoji" in str(e).lower():
+            with suppress(TelegramError):
+                return await ctx.bot.send_message(chat_id, strip_custom_emojis(html_text), parse_mode=ParseMode.HTML)
+        return None
+    except TelegramError:
+        return None
+
+
+async def _play_start_intro(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, user) -> None:
+    """Greeting + 3 sequential premium emojis (0.6s each, delete between steps) before /start panel."""
+    fname = esc(getattr(user, "first_name", None) or "User")
+    greet_html = T(f'<b>Hieee {fname}...</b> <tg-emoji emoji-id="{START_GREET_EMOJI_ID}">✨</tg-emoji>')
+    greet_msg = await _send_html_safe(ctx, chat_id, greet_html)
+    if greet_msg is not None:
+        await asyncio.sleep(START_EMOJI_DELAY)
+        with suppress(TelegramError):
+            await greet_msg.delete()
+
+    for emoji_id, fallback in START_SEQUENCE_EMOJIS:
+        em_msg = await _send_html_safe(ctx, chat_id, f'<tg-emoji emoji-id="{emoji_id}">{fallback}</tg-emoji>')
+        if em_msg is not None:
+            await asyncio.sleep(START_EMOJI_DELAY)
+            with suppress(TelegramError):
+                await em_msg.delete()
+
+
 async def start_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
     if not msg or not chat or not user:
@@ -401,6 +442,16 @@ async def start_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await dbase.add_user(user.id, user.first_name, user.username)
     except Exception:
         pass
+
+    # React to the /start message with 🍓 (big=True)
+    with suppress(TelegramError):
+        await ctx.bot.set_message_reaction(
+            chat_id=chat.id,
+            message_id=msg.message_id,
+            reaction=[ReactionTypeEmoji(START_REACTION_EMOJI)],
+            is_big=True,
+        )
+
     if chat.type == ChatType.PRIVATE:
         await startlogs.log_user_start(ctx, user)
         deep = (ctx.args[0].lower() if ctx.args else "").strip()
@@ -415,6 +466,8 @@ async def start_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     return
             await rp.send_panel(ctx, chat.id, help_index_panel(0), reply_to=msg.message_id)
             return
+
+        await _play_start_intro(ctx, chat.id, user)
         await rp.send_panel(
             ctx,
             chat.id,

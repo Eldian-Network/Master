@@ -2,6 +2,9 @@
 python-telegram-bot>=21.6,<23.0
 httpx>=0.27.0
 
+# MTProto 2 GB Backup Upload / Download (Telethon; Pyrogram also auto-detected if installed)
+telethon>=1.36.0
+
 # Async MongoDB Driver (+ SRV URI support)
 pymongo>=4.10.0
 dnspython>=2.6.0

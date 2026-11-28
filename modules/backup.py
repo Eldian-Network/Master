@@ -1,7 +1,8 @@
-"""Database Backup (one-go mongodump --archive --gzip), /restore, and /restart (/update)."""
+"""Database Backup (one-go mongodump --archive --gzip + 2 GB MTProto upload/download), /restore, and /restart (/update)."""
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import logging
 import os
@@ -27,14 +28,29 @@ IST = timezone(timedelta(hours=5, minutes=30), "IST")
 BACKUP_FILE_JSON = config.BACKUP_FILE_JSON
 RESTART_STATE_JSON = ".restart_state.json"
 BACKUP_HOURS = [0, 6, 12, 18]
-# Telegram Bot API limit is 50 MB; upload as 1 file up to 48 MB, auto-split only if > 48 MB
+# HTTP Bot API limits: 50 MB upload / 20 MB download; MTProto (Pyrogram/Telethon) supports up to 2 GB!
 MAX_UPLOAD_BYTES = 48 * 1024 * 1024
+PTB_MAX_DOWNLOAD_BYTES = 19 * 1024 * 1024
+MTPROTO_MAX_BYTES = 2000 * 1024 * 1024
+MTPROTO_SESSION_DIR = str(config.BASE_DIR / "backup")
+_MTPROTO_LOCK = asyncio.Lock()
 
 COMMANDS = [
-    ("backup", "Create & upload one-go mongodump backup (Owner)"),
-    ("restore", "Restore MongoDB backup from file or channel (Owner)"),
+    ("backup", "Create & upload one-go mongodump backup (up to 2 GB via MTProto)"),
+    ("restore", "Restore MongoDB backup from file or channel (up to 2 GB)"),
     ("restart", "Restart the bot (use '/restart pull' to git pull first)"),
 ]
+
+
+def _mtproto_backend() -> str | None:
+    """Detect available MTProto library (Pyrogram or Telethon) when API_ID + API_HASH + BOT_TOKEN exist."""
+    if not (config.API_ID and config.API_HASH and config.BOT_TOKEN):
+        return None
+    if importlib.util.find_spec("pyrogram") is not None:
+        return "pyrogram"
+    if importlib.util.find_spec("telethon") is not None:
+        return "telethon"
+    return None
 
 
 def _is_backup_filename(fname: str | None) -> bool:
@@ -52,7 +68,7 @@ def _fmt_size(num_bytes: int) -> str:
 
 
 def _split_file(file_path: str, chunk_size: int = MAX_UPLOAD_BYTES) -> list[str]:
-    """Split an archive into <= chunk_size numbered parts (.001, .002, ...) only when needed."""
+    """Split an archive into <= chunk_size numbered parts (.001, .002, ...) only as fallback when MTProto is unavailable."""
     size = os.path.getsize(file_path)
     if size <= chunk_size:
         return [file_path]
@@ -71,12 +87,11 @@ def _split_file(file_path: str, chunk_size: int = MAX_UPLOAD_BYTES) -> list[str]
     return parts
 
 
-def backup_db(db_name: str, path: str) -> tuple[list[str] | None, int, str | None]:
+def backup_db(db_name: str, path: str) -> tuple[str | None, int, str | None]:
     """Dump the entire MongoDB database in one go via `mongodump --archive=<file>.archive.gz --gzip`.
 
-    Produces a single compressed archive file directly (no intermediate folder/zip pass).
-    Splits ONLY if the single gzip archive still exceeds Telegram's 50 MB Bot API upload cap.
-    Returns `(part_paths, total_bytes, error_msg)`.
+    Produces ONE single compressed archive file directly (no intermediate folder/zip pass).
+    Returns `(archive_path, total_bytes, error_msg)`.
     """
     if not shutil.which("mongodump"):
         return None, 0, "mongodump binary not found in PATH"
@@ -105,12 +120,7 @@ def backup_db(db_name: str, path: str) -> tuple[list[str] | None, int, str | Non
         if not os.path.exists(archive_path):
             return None, 0, "Backup failed: mongodump did not produce an archive file"
 
-        total_bytes = os.path.getsize(archive_path)
-        parts = _split_file(archive_path, MAX_UPLOAD_BYTES)
-        if len(parts) > 1:
-            with suppress(OSError):
-                os.remove(archive_path)
-        return parts, total_bytes, None
+        return archive_path, os.path.getsize(archive_path), None
     except Exception as e:
         return None, 0, f"Backup error: {e}"
 
@@ -184,8 +194,9 @@ async def _record_backup_meta(app_or_bot, file_id: str, message_id: int | None =
             await bot.pin_chat_message(chat_id=target_ch, message_id=message_id, disable_notification=True)
 
 
-async def _resolve_latest_backup_file_id(app: Application) -> str | None:
-    candidates: list[tuple[float, str]] = []
+async def _resolve_latest_backup_info(app: Application) -> dict | None:
+    """Return latest backup metadata dict: {file_id, chat_id, message_id, file_name, updated}."""
+    candidates: list[tuple[float, dict]] = []
 
     if config.LOG_CHANNEL:
         try:
@@ -195,7 +206,18 @@ async def _resolve_latest_backup_file_id(app: Application) -> str | None:
                 fname = (pinned.document.file_name or "").lower()
                 if _is_backup_filename(fname) or "backup" in (pinned.caption or "").lower():
                     ts = pinned.date.timestamp() if getattr(pinned, "date", None) else time.time()
-                    candidates.append((ts, pinned.document.file_id))
+                    candidates.append(
+                        (
+                            ts,
+                            {
+                                "file_id": pinned.document.file_id,
+                                "chat_id": config.LOG_CHANNEL,
+                                "message_id": pinned.message_id,
+                                "file_name": pinned.document.file_name or "",
+                                "file_size": getattr(pinned.document, "file_size", 0) or 0,
+                            },
+                        )
+                    )
         except Exception:
             pass
 
@@ -203,15 +225,15 @@ async def _resolve_latest_backup_file_id(app: Application) -> str | None:
         try:
             with open(BACKUP_FILE_JSON, "r", encoding="utf-8") as jf:
                 data = json.load(jf)
-                if data.get("file_id"):
-                    candidates.append((float(data.get("updated") or 0.0), data["file_id"]))
+                if data.get("file_id") or data.get("message_id"):
+                    candidates.append((float(data.get("updated") or 0.0), data))
         except Exception:
             pass
 
     try:
         meta = await dbase.get_latest_backup_meta()
-        if meta and meta.get("file_id"):
-            candidates.append((float(meta.get("updated") or 0.0), meta["file_id"]))
+        if meta and (meta.get("file_id") or meta.get("message_id")):
+            candidates.append((float(meta.get("updated") or 0.0), meta))
     except Exception:
         pass
 
@@ -221,23 +243,198 @@ async def _resolve_latest_backup_file_id(app: Application) -> str | None:
     return candidates[0][1]
 
 
+async def _resolve_latest_backup_file_id(app: Application) -> str | None:
+    info = await _resolve_latest_backup_info(app)
+    return info.get("file_id") if info else None
+
+
+async def _resolve_peer_hint(bot, chat_id: int) -> str | int:
+    """Prefer @username when available so MTProto resolves entities even on a fresh session."""
+    with suppress(Exception):
+        chat = await bot.get_chat(chat_id)
+        uname = getattr(chat, "username", None)
+        if uname:
+            return f"@{uname}"
+    return chat_id
+
+
+async def _mtproto_upload_single(
+    bot,
+    targets: list[tuple[int, str]],
+    file_path: str,
+) -> dict[int, dict]:
+    """Upload ONE single file (up to 2 GB) to all targets via Pyrogram or Telethon MTProto.
+
+    Returns `{chat_id: {"message_id": int, "file_id": str | None}}` for every target that succeeded.
+    """
+    backend = _mtproto_backend()
+    if not backend or not targets:
+        return {}
+
+    os.makedirs(MTPROTO_SESSION_DIR, exist_ok=True)
+    hints = {cid: await _resolve_peer_hint(bot, cid) for cid, _ in targets}
+    results: dict[int, dict] = {}
+
+    async with _MTPROTO_LOCK:
+        if backend == "pyrogram":
+            from pyrogram import Client as PyroClient  # type: ignore
+
+            client = PyroClient(
+                name="mtproto_backup_pyro",
+                api_id=config.API_ID,
+                api_hash=config.API_HASH,
+                bot_token=config.BOT_TOKEN,
+                workdir=MTPROTO_SESSION_DIR,
+                no_updates=True,
+            )
+            try:
+                await client.start()
+                uploaded_file_id: str | None = None
+                for cid, caption in targets:
+                    peer = hints[cid]
+                    try:
+                        doc_src = uploaded_file_id or file_path
+                        sent = await client.send_document(chat_id=peer, document=doc_src, caption=caption)
+                        fid = getattr(getattr(sent, "document", None), "file_id", None)
+                        if fid and not uploaded_file_id:
+                            uploaded_file_id = fid
+                        results[cid] = {"message_id": sent.id, "file_id": fid}
+                    except Exception as e:
+                        log.warning("MTProto (pyrogram) upload to %s failed: %s", cid, e)
+            except Exception as e:
+                log.warning("MTProto (pyrogram) session error: %s", e)
+            finally:
+                with suppress(Exception):
+                    await client.stop()
+            return results
+
+        if backend == "telethon":
+            from telethon import TelegramClient  # type: ignore
+
+            sess_path = os.path.join(MTPROTO_SESSION_DIR, "mtproto_backup_telethon")
+            client = TelegramClient(sess_path, config.API_ID, config.API_HASH)
+            try:
+                await client.start(bot_token=config.BOT_TOKEN)
+                uploaded_media = None
+                for cid, caption in targets:
+                    peer = hints[cid]
+                    try:
+                        entity = await client.get_input_entity(peer)
+                        sent = await client.send_file(
+                            entity,
+                            uploaded_media if uploaded_media is not None else file_path,
+                            caption=caption,
+                            force_document=True,
+                        )
+                        if uploaded_media is None and getattr(sent, "media", None):
+                            uploaded_media = sent.media
+                        results[cid] = {"message_id": sent.id, "file_id": None}
+                    except Exception as e:
+                        log.warning("MTProto (telethon) upload to %s failed: %s", cid, e)
+            except Exception as e:
+                log.warning("MTProto (telethon) session error: %s", e)
+            finally:
+                with suppress(Exception):
+                    await client.disconnect()
+            return results
+
+    return results
+
+
+async def _mtproto_download_message(bot, chat_id: int, message_id: int, dest_path: str) -> str | None:
+    """Download a backup file up to 2 GB via Pyrogram or Telethon MTProto (bypasses 20 MB Bot API cap)."""
+    backend = _mtproto_backend()
+    if not backend:
+        return None
+
+    os.makedirs(MTPROTO_SESSION_DIR, exist_ok=True)
+    peer = await _resolve_peer_hint(bot, chat_id)
+
+    async with _MTPROTO_LOCK:
+        if backend == "pyrogram":
+            from pyrogram import Client as PyroClient  # type: ignore
+
+            client = PyroClient(
+                name="mtproto_backup_pyro",
+                api_id=config.API_ID,
+                api_hash=config.API_HASH,
+                bot_token=config.BOT_TOKEN,
+                workdir=MTPROTO_SESSION_DIR,
+                no_updates=True,
+            )
+            try:
+                await client.start()
+                m = await client.get_messages(peer, message_id)
+                if not m or not getattr(m, "document", None):
+                    return None
+                return await client.download_media(m, file_name=dest_path)
+            except Exception as e:
+                log.warning("MTProto (pyrogram) download failed: %s", e)
+                return None
+            finally:
+                with suppress(Exception):
+                    await client.stop()
+
+        if backend == "telethon":
+            from telethon import TelegramClient  # type: ignore
+
+            sess_path = os.path.join(MTPROTO_SESSION_DIR, "mtproto_backup_telethon")
+            client = TelegramClient(sess_path, config.API_ID, config.API_HASH)
+            try:
+                await client.start(bot_token=config.BOT_TOKEN)
+                entity = await client.get_input_entity(peer)
+                m = await client.get_messages(entity, ids=message_id)
+                if not m or not getattr(m, "media", None):
+                    return None
+                return await client.download_media(m, file=dest_path)
+            except Exception as e:
+                log.warning("MTProto (telethon) download failed: %s", e)
+                return None
+            finally:
+                with suppress(Exception):
+                    await client.disconnect()
+
+    return None
+
+
 async def auto_restore_latest_backup(app: Application) -> str:
-    file_id = await _resolve_latest_backup_file_id(app)
-    if not file_id:
+    info = await _resolve_latest_backup_info(app)
+    if not info:
         return "No recent backup found (skipped restore)"
 
+    file_id = info.get("file_id")
+    src_chat = info.get("chat_id") or config.LOG_CHANNEL
+    src_mid = info.get("message_id")
+    fname = (info.get("file_name") or "").lower()
+    ext = ".archive.gz" if fname.endswith(".gz") else (".zip" if fname.endswith(".zip") else ".archive.gz")
+
     os.makedirs("./backup", exist_ok=True)
-    file_path = ""
+    file_path = f"./backup/auto_restore_{int(time.time())}{ext}"
     try:
-        tg_file = await app.bot.get_file(file_id)
-        remote_path = (getattr(tg_file, "file_path", None) or "").lower()
-        ext = ".archive.gz" if remote_path.endswith(".gz") else ".zip"
-        file_path = f"./backup/auto_restore_{int(time.time())}{ext}"
-        await tg_file.download_to_drive(custom_path=file_path)
-        if not os.path.exists(file_path):
+        downloaded = False
+        if file_id and int(info.get("file_size") or 0) <= PTB_MAX_DOWNLOAD_BYTES:
+            try:
+                tg_file = await app.bot.get_file(file_id)
+                remote_path = (getattr(tg_file, "file_path", None) or "").lower()
+                if remote_path.endswith(".zip") and not file_path.endswith(".zip"):
+                    file_path = file_path.rsplit(".", 2)[0] + ".zip"
+                await tg_file.download_to_drive(custom_path=file_path)
+                downloaded = os.path.exists(file_path)
+            except Exception as e:
+                log.info("PTB get_file fallback to MTProto (%s)", e)
+
+        if not downloaded and src_chat and src_mid:
+            out = await _mtproto_download_message(app.bot, int(src_chat), int(src_mid), file_path)
+            downloaded = bool(out and os.path.exists(out))
+            if downloaded and out:
+                file_path = out
+
+        if not downloaded or not os.path.exists(file_path):
             return "Failed to download latest backup file"
+
         result = await asyncio.to_thread(restore_db, file_path)
-        await _record_backup_meta(app.bot, file_id=file_id, chat_id=config.LOG_CHANNEL)
+        if file_id:
+            await _record_backup_meta(app.bot, file_id=file_id, message_id=src_mid, chat_id=src_chat)
         return result
     except Exception as e:
         log.warning("Auto-restore failed: %s", e)
@@ -249,7 +446,7 @@ async def auto_restore_latest_backup(app: Application) -> str:
 
 
 async def _upload_backup_parts(bot, target_chat_id: int, parts: list[str], total_bytes: int, label: str):
-    """Upload one or more compressed backup parts to target_chat_id; returns last Message."""
+    """Upload one or more compressed backup parts via PTB Bot API; returns last Message."""
     total_parts = len(parts)
     last_msg = None
     for idx, part_path in enumerate(parts, 1):
@@ -268,9 +465,56 @@ async def _upload_backup_parts(bot, target_chat_id: int, parts: list[str], total
     return last_msg
 
 
-def _cleanup_paths(base_dir: str, parts: list[str] | None) -> None:
+async def _deliver_backup(
+    bot,
+    targets: list[tuple[int, str]],
+    archive_path: str,
+    total_bytes: int,
+) -> tuple[dict[int, dict], int, str, list[str]]:
+    """Deliver single-file backup to targets:
+    - <= 48 MB: single file directly via PTB Bot API
+    - > 48 MB up to 2 GB: single file via MTProto (Pyrogram/Telethon)
+    - Fallback if MTProto unavailable or peer unresolved: 48 MB split parts via PTB Bot API.
+
+    Returns `(results_by_chat_id, parts_count, transport_label, extra_files_to_cleanup)`.
+    """
+    results: dict[int, dict] = {}
+    extra_cleanup: list[str] = []
+
+    if total_bytes <= MAX_UPLOAD_BYTES:
+        for cid, label in targets:
+            sent = await _upload_backup_parts(bot, cid, [archive_path], total_bytes, label)
+            if sent:
+                fid = sent.document.file_id if sent.document else None
+                results[cid] = {"message_id": sent.message_id, "file_id": fid}
+        return results, 1, "Bot API (single file)", extra_cleanup
+
+    # > 48 MB: try MTProto single-file upload (supports up to 2 GB!)
+    remaining: list[tuple[int, str]] = list(targets)
+    if total_bytes <= MTPROTO_MAX_BYTES and _mtproto_backend():
+        mt_targets = [(cid, f"{label} ({_fmt_size(total_bytes)})") for cid, label in targets]
+        mt_res = await _mtproto_upload_single(bot, mt_targets, archive_path)
+        results.update(mt_res)
+        remaining = [(cid, label) for cid, label in targets if cid not in mt_res]
+        if not remaining:
+            return results, 1, f"MTProto/{_mtproto_backend()} (single file, up to 2 GB)", extra_cleanup
+
+    # Fallback: split into <= 48 MB parts for any remaining targets
+    parts = _split_file(archive_path, MAX_UPLOAD_BYTES)
+    if len(parts) > 1:
+        extra_cleanup.extend(parts)
+    for cid, label in remaining:
+        sent = await _upload_backup_parts(bot, cid, parts, total_bytes, label)
+        if sent:
+            fid = sent.document.file_id if sent.document else None
+            results[cid] = {"message_id": sent.message_id, "file_id": fid}
+    transport = "MTProto + split fallback" if len(results) > len(remaining) else "Bot API (split)"
+    return results, len(parts), transport, extra_cleanup
+
+
+def _cleanup_paths(base_dir: str, extra_files: list[str] | None) -> None:
     shutil.rmtree(base_dir, ignore_errors=True)
-    for p in parts or []:
+    for p in extra_files or []:
         with suppress(OSError):
             os.remove(p)
     for suffix in (".archive.gz", ".zip"):
@@ -288,7 +532,7 @@ async def handle_backup(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         chat.id,
         rp.quick_panel(
             "Database Backup",
-            f"🔄 Dumping & compressing <code>{esc(config.DATABASE_NAME)}</code> with gzip...",
+            f"🔄 Dumping <code>{esc(config.DATABASE_NAME)}</code> in one go with <code>mongodump --archive --gzip</code>...",
             fallback_emoji="🔄",
         ),
         reply_to=msg.message_id,
@@ -297,9 +541,9 @@ async def handle_backup(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     safe_name = config.DATABASE_NAME.replace(" ", "_")
     path = f"./backup/{safe_name}_{int(time.time())}"
-    parts, total_bytes, error_msg = await asyncio.to_thread(backup_db, config.DATABASE_NAME, path)
+    archive_path, total_bytes, error_msg = await asyncio.to_thread(backup_db, config.DATABASE_NAME, path)
 
-    if not parts:
+    if not archive_path:
         if status_id:
             await rp.edit_message_panel(
                 ctx.bot,
@@ -309,6 +553,11 @@ async def handle_backup(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             )
         return
 
+    via_hint = (
+        f"MTProto ({_mtproto_backend()})"
+        if total_bytes > MAX_UPLOAD_BYTES and _mtproto_backend()
+        else "Bot API"
+    )
     if status_id:
         await rp.edit_message_panel(
             ctx.bot,
@@ -317,41 +566,43 @@ async def handle_backup(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             rp.quick_panel(
                 "Uploading Backup",
                 f"• Size: <b>{_fmt_size(total_bytes)}</b>\n"
-                f"• Parts: <b>{len(parts)}</b>\n"
-                f"• Uploading to Telegram...",
+                f"• Transport: <code>{via_hint}</code>\n"
+                f"• Uploading single archive to Telegram...",
                 fallback_emoji="🔄",
             ),
         )
 
+    extra_cleanup: list[str] = [archive_path]
     try:
+        targets: list[tuple[int, str]] = []
         if config.LOG_CHANNEL:
-            ch_msg = await _upload_backup_parts(
-                ctx.bot,
-                config.LOG_CHANNEL,
-                parts,
-                total_bytes,
-                f"🔄 Manual Backup — {config.BOT_NAME}",
-            )
-            if ch_msg and ch_msg.document and len(parts) == 1:
-                await _record_backup_meta(ctx.bot, ch_msg.document.file_id, ch_msg.message_id, config.LOG_CHANNEL)
+            targets.append((config.LOG_CHANNEL, f"🔄 Manual Backup — {config.BOT_NAME}"))
+        targets.append((user.id, f"✅ Database Backup — {config.DATABASE_NAME}"))
 
-        sent = await _upload_backup_parts(
-            ctx.bot,
-            user.id,
-            parts,
-            total_bytes,
-            f"✅ Database Backup — {config.DATABASE_NAME}",
-        )
-        if sent and sent.document and not config.LOG_CHANNEL and len(parts) == 1:
-            await _record_backup_meta(ctx.bot, sent.document.file_id, sent.message_id)
+        res_map, parts_cnt, transport, split_files = await _deliver_backup(ctx.bot, targets, archive_path, total_bytes)
+        extra_cleanup.extend(split_files)
+
+        if config.LOG_CHANNEL and config.LOG_CHANNEL in res_map and parts_cnt == 1:
+            ch_info = res_map[config.LOG_CHANNEL]
+            await _record_backup_meta(
+                ctx.bot,
+                ch_info.get("file_id") or "",
+                ch_info.get("message_id"),
+                config.LOG_CHANNEL,
+            )
+        elif not config.LOG_CHANNEL and user.id in res_map and parts_cnt == 1:
+            u_info = res_map[user.id]
+            if u_info.get("file_id"):
+                await _record_backup_meta(ctx.bot, u_info["file_id"], u_info.get("message_id"))
 
         if status_id:
             note = (
                 f"• Database: <code>{esc(config.DATABASE_NAME)}</code>\n"
-                f"• Compressed Size: <b>{_fmt_size(total_bytes)}</b>\n"
-                f"• Uploaded Parts: <b>{len(parts)}</b>"
+                f"• Archive Size: <b>{_fmt_size(total_bytes)}</b>\n"
+                f"• Transport: <code>{esc(transport)}</code>\n"
+                f"• Files Sent: <b>{parts_cnt}</b>"
             )
-            if len(parts) > 1:
+            if parts_cnt > 1:
                 note += "\n• Combine parts with <code>cat *.archive.gz.* &gt; backup.archive.gz</code> before restoring."
             await rp.edit_message_panel(
                 ctx.bot,
@@ -372,7 +623,7 @@ async def handle_backup(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 ),
             )
     finally:
-        _cleanup_paths(path, parts)
+        _cleanup_paths(path, extra_cleanup)
 
 
 async def handle_restore(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -409,8 +660,25 @@ async def handle_restore(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     file_path = f"./backup/restore_{doc.file_unique_id}{ext}"
     os.makedirs("./backup", exist_ok=True)
     try:
-        tg_file = await ctx.bot.get_file(doc.file_id)
-        await tg_file.download_to_drive(custom_path=file_path)
+        downloaded = False
+        if (doc.file_size or 0) <= PTB_MAX_DOWNLOAD_BYTES:
+            try:
+                tg_file = await ctx.bot.get_file(doc.file_id)
+                await tg_file.download_to_drive(custom_path=file_path)
+                downloaded = os.path.exists(file_path)
+            except Exception as e:
+                log.info("PTB restore get_file fallback to MTProto (%s)", e)
+
+        if not downloaded:
+            out = await _mtproto_download_message(ctx.bot, chat.id, msg.reply_to_message.message_id, file_path)
+            if out and os.path.exists(out):
+                file_path = out
+                downloaded = True
+
+        if not downloaded:
+            raise RuntimeError(
+                "File exceeds 20 MB Bot API download limit and MTProto (API_ID/API_HASH + telethon/pyrogram) is unavailable."
+            )
     except Exception as e:
         if status_id:
             await rp.edit_message_panel(
@@ -422,7 +690,7 @@ async def handle_restore(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     result = await asyncio.to_thread(restore_db, file_path)
-    await _record_backup_meta(ctx.bot, file_id=doc.file_id)
+    await _record_backup_meta(ctx.bot, file_id=doc.file_id, message_id=msg.reply_to_message.message_id, chat_id=chat.id)
     with suppress(OSError):
         os.remove(file_path)
     if status_id:
@@ -554,24 +822,31 @@ async def scheduled_backup(app: Application):
         return
     safe_name = config.DATABASE_NAME.replace(" ", "_")
     path = f"./backup/{safe_name}_{int(time.time())}"
-    parts, total_bytes, error_msg = await asyncio.to_thread(backup_db, config.DATABASE_NAME, path)
-    if not parts:
+    archive_path, total_bytes, error_msg = await asyncio.to_thread(backup_db, config.DATABASE_NAME, path)
+    if not archive_path:
         log.error("Scheduled backup failed: %s", error_msg)
         return
+    extra_cleanup: list[str] = [archive_path]
     try:
-        last_msg = await _upload_backup_parts(
+        res_map, parts_cnt, _transport, split_files = await _deliver_backup(
             app.bot,
-            config.LOG_CHANNEL,
-            parts,
+            [(config.LOG_CHANNEL, f"🔄 Automatic Backup — {config.BOT_NAME}")],
+            archive_path,
             total_bytes,
-            f"🔄 Automatic Backup — {config.BOT_NAME}",
         )
-        if last_msg and last_msg.document and len(parts) == 1:
-            await _record_backup_meta(app.bot, last_msg.document.file_id, last_msg.message_id, config.LOG_CHANNEL)
+        extra_cleanup.extend(split_files)
+        if config.LOG_CHANNEL in res_map and parts_cnt == 1:
+            ch_info = res_map[config.LOG_CHANNEL]
+            await _record_backup_meta(
+                app.bot,
+                ch_info.get("file_id") or "",
+                ch_info.get("message_id"),
+                config.LOG_CHANNEL,
+            )
     except Exception as e:
         log.error("Failed uploading scheduled backup: %s", e)
     finally:
-        _cleanup_paths(path, parts)
+        _cleanup_paths(path, extra_cleanup)
 
 
 async def _scheduler_loop(app: Application):

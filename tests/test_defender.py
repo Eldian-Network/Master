@@ -468,13 +468,21 @@ class TestModulePureLogic(unittest.TestCase):
             self.assertEqual(det["blocks"][0]["type"], "blockquote")
         self.assertEqual(updatepost.COMMANDS, [])
 
-        # Backup one-go mongodump archive detection + auto-split helper + fun BASE_URL + DM forwarder
+        # Backup one-go mongodump + MTProto 2 GB capability + /start reaction & animation + fun BASE_URL
         self.assertEqual(fun.BASE_URL, "https://api.waifu.pics")
         self.assertTrue(config.FORWARD_DM_TO_OWNER)
         self.assertLessEqual(backup.MAX_UPLOAD_BYTES, 50 * 1024 * 1024)
+        self.assertEqual(backup.MTPROTO_MAX_BYTES, 2000 * 1024 * 1024)
         self.assertTrue(backup._is_backup_filename("Nobara_12345.archive.gz"))
         self.assertTrue(backup._is_backup_filename("Nobara_12345.zip"))
         self.assertFalse(backup._is_backup_filename("notes.txt"))
+        self.assertEqual(panels.START_REACTION_EMOJI, "🍓")
+        self.assertEqual(panels.START_GREET_EMOJI_ID, "5219672809936006424")
+        self.assertEqual(
+            [eid for eid, _ in panels.START_SEQUENCE_EMOJIS],
+            ["6170217276621465566", "5260567255145539253", "5411439857002113489"],
+        )
+        self.assertEqual(panels.START_EMOJI_DELAY, 0.6)
         import tempfile, os
         with tempfile.TemporaryDirectory() as td:
             big = os.path.join(td, "test.archive.gz")
