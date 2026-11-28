@@ -366,9 +366,9 @@ async def group_settings_panel(chat_id: int, chat_title: str) -> rp.RichPanel:
 def build_group_start_text(first_name: str) -> str:
     return (
         f'<tg-emoji emoji-id="5172834782823842584">✨</tg-emoji> '
-        f"<b>𝖧𝖾𝗅𝗅𝗈, {esc(first_name or 'User')} &lt;3</b>\n"
+        f"<b>Hello, {esc(first_name or 'User')} &lt;3</b>\n"
         f'<tg-emoji emoji-id="5447410659077661506">🌐</tg-emoji> '
-        f"𝖢𝗅𝗂𝖼𝗄 𝗍𝗁𝖾 𝖻𝗎𝗍𝗍𝗈𝗇 𝖻𝖾𝗅𝗈𝗐 𝗍𝗈 𝖾𝗑𝗉𝗅𝗈𝗋𝖾 𝗆𝗒 𝖿𝖾𝖺𝗍𝗎𝗋𝖾𝗌!"
+        f"Click the button below to explore my features!"
     )
 
 
@@ -378,15 +378,17 @@ def group_start_panel(ctx: ContextTypes.DEFAULT_TYPE, user, *, start_param: str 
     fname = getattr(user, "first_name", None) or "User"
     return rp.RichPanel(
         blocks=[
-            rp.quote(build_group_start_text(fname), fancy=False),
+            rp.quote(build_group_start_text(fname)),
+            rp.divider(),
             rp.row(
                 rp.btn(
-                    "Sᴛᴀʀᴛ ɪɴ ᴘᴍ",
+                    "Start in PM",
                     url=f"https://t.me/{username}?start={start_param}",
                     style="primary",
-                    fancy=False,
+                    icon=config.PREMIUM_EMOJIS["💎"],
                 )
             ),
+            rp.footer(),
         ]
     )
 

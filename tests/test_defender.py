@@ -89,7 +89,7 @@ class TestFontAndRichPanel(unittest.TestCase):
         self.assertNotIn("<b>", joined_txt)
         self.assertNotIn("<tg-emoji", joined_txt)
 
-        # Group /start & /help panel matches exact Sᴛᴀʀᴛ ɪɴ ᴘᴍ deep-link format with native custom_emoji
+        # Group /start & /help panel matches unified bold-italic Rich Panel style with native custom_emoji
         from types import SimpleNamespace
         fake_ctx = SimpleNamespace(application=SimpleNamespace(bot_data={"me": SimpleNamespace(username="Nobara_Xprobot")}))
         fake_u = SimpleNamespace(first_name="Sung")
@@ -99,10 +99,11 @@ class TestFontAndRichPanel(unittest.TestCase):
         gp_segs = gp_rich["blocks"][0]["blocks"][0]["text"]
         self.assertIsInstance(gp_segs, list)
         self.assertEqual(gp_segs[0], {"type": "custom_emoji", "custom_emoji_id": "5172834782823842584", "alternative_text": "✨"})
-        self.assertIn("𝖧𝖾𝗅𝗅𝗈, Sung <3", "".join(s for s in gp_segs if isinstance(s, str)))
-        self.assertEqual(gp_rich["blocks"][1]["buttons"][0]["text"], "Sᴛᴀʀᴛ ɪɴ ᴘᴍ")
-        self.assertEqual(gp_rich["blocks"][1]["buttons"][0]["url"], "https://t.me/Nobara_Xprobot?start=help")
-        self.assertEqual(gp_rich["blocks"][1]["buttons"][0]["style"], "primary")
+        self.assertIn(F("Hello, Sung <3"), "".join(s for s in gp_segs if isinstance(s, str)))
+        gp_btn_blk = [b for b in gp_rich["blocks"] if b["type"] == "buttons"][0]
+        self.assertEqual(gp_btn_blk["buttons"][0]["text"], F("Start in PM"))
+        self.assertEqual(gp_btn_blk["buttons"][0]["url"], "https://t.me/Nobara_Xprobot?start=help")
+        self.assertEqual(gp_btn_blk["buttons"][0]["style"], "primary")
 
         # All 24 premium emojis auto-upgrade in T() without double-wrapping existing <tg-emoji>
         self.assertGreaterEqual(len(config.PREMIUM_EMOJIS), 24)
@@ -450,6 +451,16 @@ class TestModulePureLogic(unittest.TestCase):
             det = updatepost.build_update_detail_panel(fake_ctx2, key).to_rich_payload()
             self.assertEqual(det["blocks"][0]["type"], "blockquote")
         self.assertEqual(updatepost.COMMANDS, [])
+
+        # Backup auto-split helper for archives > 45 MB
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as td:
+            big = os.path.join(td, "test.zip")
+            with open(big, "wb") as f:
+                f.write(b"A" * 250)
+            parts = backup._split_file(big, chunk_size=100)
+            self.assertEqual(len(parts), 3)
+            self.assertEqual(sum(os.path.getsize(p) for p in parts), 250)
 
 
 class TestResilienceAsync(unittest.IsolatedAsyncioTestCase):
