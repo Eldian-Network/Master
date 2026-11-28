@@ -482,7 +482,7 @@ class TestModulePureLogic(unittest.TestCase):
             [eid for eid, _ in panels.START_SEQUENCE_EMOJIS],
             ["6170217276621465566", "5260567255145539253", "5411439857002113489"],
         )
-        self.assertEqual(panels.START_EMOJI_DELAY, 0.6)
+        self.assertEqual(panels.START_EMOJI_DELAY, 0.5)
         import tempfile, os
         with tempfile.TemporaryDirectory() as td:
             big = os.path.join(td, "test.archive.gz")

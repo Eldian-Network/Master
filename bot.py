@@ -62,6 +62,7 @@ logging.basicConfig(
 )
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("apscheduler").setLevel(logging.WARNING)
+logging.getLogger("telethon").setLevel(logging.WARNING)
 log = logging.getLogger("bot")
 
 # Deduplicate user/group DB upserts for 5 minutes so 100k msg/min doesn't flood MongoDB writes

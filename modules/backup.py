@@ -312,7 +312,7 @@ async def _mtproto_upload_single(
             from telethon import TelegramClient  # type: ignore
 
             sess_path = os.path.join(MTPROTO_SESSION_DIR, "mtproto_backup_telethon")
-            client = TelegramClient(sess_path, config.API_ID, config.API_HASH)
+            client = TelegramClient(sess_path, config.API_ID, config.API_HASH, receive_updates=False)
             try:
                 await client.start(bot_token=config.BOT_TOKEN)
                 uploaded_media = None
@@ -379,7 +379,7 @@ async def _mtproto_download_message(bot, chat_id: int, message_id: int, dest_pat
             from telethon import TelegramClient  # type: ignore
 
             sess_path = os.path.join(MTPROTO_SESSION_DIR, "mtproto_backup_telethon")
-            client = TelegramClient(sess_path, config.API_ID, config.API_HASH)
+            client = TelegramClient(sess_path, config.API_ID, config.API_HASH, receive_updates=False)
             try:
                 await client.start(bot_token=config.BOT_TOKEN)
                 entity = await client.get_input_entity(peer)

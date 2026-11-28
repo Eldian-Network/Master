@@ -56,7 +56,7 @@ START_SEQUENCE_EMOJIS: tuple[tuple[str, str], ...] = (
     ("5260567255145539253", "💫"),
     ("5411439857002113489", "🌸"),
 )
-START_EMOJI_DELAY: float = 0.6
+START_EMOJI_DELAY: float = 0.5
 
 # Complete Help Directory using MODULE_EMOJI + HELP_EMOJI_IDS
 HELP_SECTIONS: list[tuple[str, str, str, str]] = [
@@ -416,8 +416,31 @@ async def _send_html_safe(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, html_tex
         return None
 
 
+async def _edit_html_safe(bot, chat_id: int, message_id: int, html_text: str) -> bool:
+    """Edit an HTML message with <tg-emoji>, gracefully stripping custom emoji tags if unsupported."""
+    try:
+        await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=html_text, parse_mode=ParseMode.HTML)
+        return True
+    except BadRequest as e:
+        err = str(e).lower()
+        if "message is not modified" in err:
+            return True
+        if "emoji" in err:
+            with suppress(TelegramError):
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=strip_custom_emojis(html_text),
+                    parse_mode=ParseMode.HTML,
+                )
+                return True
+        return False
+    except TelegramError:
+        return False
+
+
 async def _play_start_intro(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, user) -> None:
-    """Greeting + 3 sequential premium emojis (0.6s each, delete between steps) before /start panel."""
+    """Greeting + 3 sequential premium emojis edited in-place (0.5s each) before /start panel."""
     fname = esc(getattr(user, "first_name", None) or "User")
     greet_html = T(f'<b>Hieee {fname}...</b> <tg-emoji emoji-id="{START_GREET_EMOJI_ID}">✨</tg-emoji>')
     greet_msg = await _send_html_safe(ctx, chat_id, greet_html)
@@ -426,12 +449,20 @@ async def _play_start_intro(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, user) 
         with suppress(TelegramError):
             await greet_msg.delete()
 
-    for emoji_id, fallback in START_SEQUENCE_EMOJIS:
-        em_msg = await _send_html_safe(ctx, chat_id, f'<tg-emoji emoji-id="{emoji_id}">{fallback}</tg-emoji>')
-        if em_msg is not None:
+    first_id, first_fb = START_SEQUENCE_EMOJIS[0]
+    em_msg = await _send_html_safe(ctx, chat_id, f'<tg-emoji emoji-id="{first_id}">{first_fb}</tg-emoji>')
+    if em_msg is not None:
+        await asyncio.sleep(START_EMOJI_DELAY)
+        for emoji_id, fallback in START_SEQUENCE_EMOJIS[1:]:
+            await _edit_html_safe(
+                ctx.bot,
+                chat_id,
+                em_msg.message_id,
+                f'<tg-emoji emoji-id="{emoji_id}">{fallback}</tg-emoji>',
+            )
             await asyncio.sleep(START_EMOJI_DELAY)
-            with suppress(TelegramError):
-                await em_msg.delete()
+        with suppress(TelegramError):
+            await em_msg.delete()
 
 
 async def start_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
