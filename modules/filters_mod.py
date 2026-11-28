@@ -30,6 +30,7 @@ from common import (
     T,
     _u16,
     add_to_rows,
+    anon_guard,
     esc,
     extract_rich_buttons,
     get_rich_message,
@@ -512,15 +513,15 @@ async def trigger_filter(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 def register(app: Application):
     app.add_handler(
-        MessageHandler(tg_filters.Regex(r"^[./]filter(?:\s+(.+))?$") & tg_filters.ChatType.GROUPS, filter_cmd),
+        MessageHandler(tg_filters.Regex(r"^[./]filter(?:\s+(.+))?$") & tg_filters.ChatType.GROUPS, anon_guard(filter_cmd)),
         group=0,
     )
     app.add_handler(
-        MessageHandler(tg_filters.Regex(r"^[./]unfilterall$") & tg_filters.ChatType.GROUPS, unfilterall_cmd),
+        MessageHandler(tg_filters.Regex(r"^[./]unfilterall$") & tg_filters.ChatType.GROUPS, anon_guard(unfilterall_cmd)),
         group=0,
     )
     app.add_handler(
-        MessageHandler(tg_filters.Regex(r"^[./]unfilter(?:\s+(.+))?$") & tg_filters.ChatType.GROUPS, unfilter_cmd),
+        MessageHandler(tg_filters.Regex(r"^[./]unfilter(?:\s+(.+))?$") & tg_filters.ChatType.GROUPS, anon_guard(unfilter_cmd)),
         group=0,
     )
     app.add_handler(

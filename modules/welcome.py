@@ -543,25 +543,31 @@ async def on_my_chat_member(update, ctx):
 
 def register(app):
     grp = filters.ChatType.GROUPS
-    dual_command(app, "setwelcome", setwelcome_cmd, group_only=True)
+    dual_command(app, "setwelcome", setwelcome_cmd, group_only=True, anon_right="change_info")
     app.add_handler(
-        MessageHandler(filters.CaptionRegex(re.compile(r"^[/.]setwelcome(@\w+)?(\s|$)", re.I)) & grp, anon_guard(setwelcome_cmd))
+        MessageHandler(
+            filters.CaptionRegex(re.compile(r"^[/.]setwelcome(@\w+)?(\s|$)", re.I)) & grp,
+            anon_guard(setwelcome_cmd, right="change_info"),
+        )
     )
-    dual_command(app, "welcome", welcome_cmd, group_only=True)
-    dual_command(app, "resetwelcome", resetwelcome_cmd, group_only=True)
-    dual_command(app, "cleanwelcome", cleanwelcome_cmd, group_only=True)
+    dual_command(app, "welcome", welcome_cmd, group_only=True, anon_right="change_info")
+    dual_command(app, "resetwelcome", resetwelcome_cmd, group_only=True, anon_right="change_info")
+    dual_command(app, "cleanwelcome", cleanwelcome_cmd, group_only=True, anon_right="change_info")
 
-    dual_command(app, "setgoodbye", setgoodbye_cmd, group_only=True)
+    dual_command(app, "setgoodbye", setgoodbye_cmd, group_only=True, anon_right="change_info")
     app.add_handler(
-        MessageHandler(filters.CaptionRegex(re.compile(r"^[/.]setgoodbye(@\w+)?(\s|$)", re.I)) & grp, anon_guard(setgoodbye_cmd))
+        MessageHandler(
+            filters.CaptionRegex(re.compile(r"^[/.]setgoodbye(@\w+)?(\s|$)", re.I)) & grp,
+            anon_guard(setgoodbye_cmd, right="change_info"),
+        )
     )
-    dual_command(app, "goodbye", goodbye_cmd, group_only=True)
-    dual_command(app, "resetgoodbye", resetgoodbye_cmd, group_only=True)
-    dual_command(app, "cleangoodbye", cleangoodbye_cmd, group_only=True)
+    dual_command(app, "goodbye", goodbye_cmd, group_only=True, anon_right="change_info")
+    dual_command(app, "resetgoodbye", resetgoodbye_cmd, group_only=True, anon_right="change_info")
+    dual_command(app, "cleangoodbye", cleangoodbye_cmd, group_only=True, anon_right="change_info")
 
-    dual_command(app, "setrules", setrules_cmd, group_only=True)
+    dual_command(app, "setrules", setrules_cmd, group_only=True, anon_right="change_info")
     dual_command(app, "rules", rules_cmd, group_only=False)
-    dual_command(app, "botperms", botperms_cmd, group_only=True)
+    dual_command(app, "botperms", botperms_cmd, group_only=True, anon_verify=True)
 
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_join), group=config.WELCOME_GROUP)
     app.add_handler(MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, on_left), group=config.WELCOME_GROUP)

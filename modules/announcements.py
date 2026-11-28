@@ -166,7 +166,7 @@ async def announce_member_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
 
 
 def register(app):
-    dual_command(app, "announcement", announcement_cmd, group_only=True)
+    dual_command(app, "announcement", announcement_cmd, group_only=True, anon_verify=True)
     app.add_handler(CallbackQueryHandler(announcement_cb, pattern=r"^ann:"))
     app.add_handler(
         ChatMemberHandler(announce_member_update, ChatMemberHandler.CHAT_MEMBER),

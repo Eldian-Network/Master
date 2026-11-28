@@ -296,7 +296,7 @@ async def stop(app):
 
 
 def register(app):
-    dual_command(app, "nightmode", nightmode_cmd, group_only=True)
+    dual_command(app, "nightmode", nightmode_cmd, group_only=True, anon_verify=True)
     app.add_handler(
         MessageHandler(filters.ChatType.GROUPS & (filters.Sticker.ALL | filters.ANIMATION), on_media, block=False),
         group=config.NIGHTMODE_GROUP,

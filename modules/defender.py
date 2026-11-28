@@ -524,18 +524,18 @@ async def defender_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 def register(app):
-    dual_command(app, "raid", raid_cmd, group_only=True)
-    dual_command(app, "ban", ban_cmd, group_only=True)
-    dual_command(app, "unban", unban_cmd, group_only=True)
-    dual_command(app, "kick", kick_cmd, group_only=True)
-    dual_command(app, "mute", mute_cmd, group_only=True)
-    dual_command(app, "unmute", unmute_cmd, group_only=True)
-    dual_command(app, "warn", warn_cmd, group_only=True)
-    dual_command(app, "unwarn", unwarn_cmd, group_only=True)
+    dual_command(app, "raid", raid_cmd, group_only=True, anon_right="delete_messages")
+    dual_command(app, "ban", ban_cmd, group_only=True, anon_right="restrict_members")
+    dual_command(app, "unban", unban_cmd, group_only=True, anon_right="restrict_members")
+    dual_command(app, "kick", kick_cmd, group_only=True, anon_right="restrict_members")
+    dual_command(app, "mute", mute_cmd, group_only=True, anon_right="restrict_members")
+    dual_command(app, "unmute", unmute_cmd, group_only=True, anon_right="restrict_members")
+    dual_command(app, "warn", warn_cmd, group_only=True, anon_right="restrict_members")
+    dual_command(app, "unwarn", unwarn_cmd, group_only=True, anon_right="restrict_members")
     dual_command(app, "warns", warns_cmd, group_only=True)
-    dual_command(app, ["resetwarns", "resetwarn"], resetwarns_cmd, group_only=True)
-    dual_command(app, "pin", pin_cmd, group_only=True)
-    dual_command(app, "unpin", unpin_cmd, group_only=True)
+    dual_command(app, ["resetwarns", "resetwarn"], resetwarns_cmd, group_only=True, anon_right="restrict_members")
+    dual_command(app, "pin", pin_cmd, group_only=True, anon_right="pin_messages")
+    dual_command(app, "unpin", unpin_cmd, group_only=True, anon_right="pin_messages")
     app.add_handler(CallbackQueryHandler(defender_cb, pattern=r"^def:"))
     app.add_handler(
         ChatMemberHandler(_raid_join_watcher, ChatMemberHandler.CHAT_MEMBER),

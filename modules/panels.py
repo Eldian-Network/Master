@@ -470,5 +470,5 @@ async def ui_router_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 def register(app):
     dual_command(app, "start", start_cmd, group=config.PANEL_GROUP)
     dual_command(app, "help", help_cmd, group=config.PANEL_GROUP)
-    dual_command(app, "settings", settings_cmd, group=config.PANEL_GROUP)
+    dual_command(app, "settings", settings_cmd, group=config.PANEL_GROUP, anon_right="delete_messages")
     app.add_handler(CallbackQueryHandler(ui_router_cb, pattern=r"^(?:ui:|source_code$)"), group=config.PANEL_GROUP)

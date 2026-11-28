@@ -21,7 +21,7 @@ from telegram.ext import CallbackQueryHandler, ContextTypes, MessageHandler, fil
 import config
 import database as dbase
 import rich_panel as rp
-from common import F, T, dual_command, is_full_admin, is_group_admin, mention, say
+from common import F, T, dual_command, is_anon_admin, is_full_admin, is_group_admin, mention, say
 from modules.guardian import is_user_permitted
 
 log = logging.getLogger("wordfilter")
@@ -314,7 +314,7 @@ async def _wordfilter_watcher(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not msg or not chat or not user or chat.type == ChatType.PRIVATE:
         return
-    if user.is_bot or user.id == config.ANON_ADMIN_ID or msg.sender_chat:
+    if user.is_bot or is_anon_admin(update) or msg.sender_chat:
         return
 
     text = msg.text or msg.caption or ""
@@ -611,7 +611,7 @@ async def wordfilter_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 def register(app):
-    dual_command(app, ["wordfilter", "wf"], wordfilter_cmd)
+    dual_command(app, ["wordfilter", "wf"], wordfilter_cmd, group_only=True, anon_right="delete_messages")
     app.add_handler(CallbackQueryHandler(wordfilter_cb, pattern=r"^wf:"))
     app.add_handler(
         MessageHandler(

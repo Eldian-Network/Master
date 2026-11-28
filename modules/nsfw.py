@@ -22,12 +22,11 @@ from telegram.ext import CallbackQueryHandler, ContextTypes, MessageHandler, fil
 import config
 import database as dbase
 import rich_panel as rp
-from common import F, T, dual_command, pe, say
+from common import F, T, dual_command, is_anon_admin, pe, say
 
 log = logging.getLogger("nsfw")
 
 OWNER_IDS = config.OWNERS
-ANON_ADMIN_ID = config.ANON_ADMIN_ID
 
 # ----------------------------------------------------------------------------
 # SETTINGS (env overridable)
@@ -774,7 +773,7 @@ async def on_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
     if not msg or not chat or not user or chat.type == ChatType.PRIVATE:
         return
-    if user.is_bot or user.id == ANON_ADMIN_ID or msg.sender_chat:
+    if user.is_bot or is_anon_admin(update) or msg.sender_chat:
         return
 
     cfg = await _cfg(chat.id)
@@ -1117,4 +1116,4 @@ def register(app):
     ) & filters.ChatType.GROUPS
     app.add_handler(MessageHandler(media, on_media), group=NSFW_GROUP)
     app.add_handler(CallbackQueryHandler(nsfw_cb, pattern=r"^nsfw:"))
-    dual_command(app, "nsfw", nsfw_cmd)
+    dual_command(app, "nsfw", nsfw_cmd, group_only=True, anon_verify=True)

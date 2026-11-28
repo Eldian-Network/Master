@@ -125,8 +125,8 @@ async def _clean_watcher(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 def register(app):
-    dual_command(app, "cleancommand", clean_cmd, group_only=True)
-    dual_command(app, "keepcommand", keep_cmd, group_only=True)
+    dual_command(app, "cleancommand", clean_cmd, group_only=True, anon_right="delete_messages")
+    dual_command(app, "keepcommand", keep_cmd, group_only=True, anon_right="delete_messages")
     app.add_handler(
         MessageHandler(
             (filters.TEXT | filters.CAPTION) & filters.ChatType.GROUPS,

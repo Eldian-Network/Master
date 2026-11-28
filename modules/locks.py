@@ -770,13 +770,13 @@ async def _locks_watcher(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 def register(app):
-    dual_command(app, "lock", lock_cmd, group_only=True)
-    dual_command(app, "unlock", unlock_cmd, group_only=True)
+    dual_command(app, "lock", lock_cmd, group_only=True, anon_right="change_info")
+    dual_command(app, "unlock", unlock_cmd, group_only=True, anon_right="change_info")
     dual_command(app, "locks", locks_cmd, group_only=True)
     dual_command(app, "locktypes", locktypes_cmd, group_only=False)
-    dual_command(app, "approve", approve_cmd, group_only=True)
-    dual_command(app, "unapprove", unapprove_cmd, group_only=True)
-    dual_command(app, "unapproveall", unapproveall_cmd, group_only=True)
+    dual_command(app, "approve", approve_cmd, group_only=True, anon_right="change_info")
+    dual_command(app, "unapprove", unapprove_cmd, group_only=True, anon_right="change_info")
+    dual_command(app, "unapproveall", unapproveall_cmd, group_only=True, anon_right="change_info")
     dual_command(app, "approved", approved_cmd, group_only=True)
     app.add_handler(CallbackQueryHandler(lock_callback, pattern=r"^lockinfo:"))
     app.add_handler(CallbackQueryHandler(unapproveall_callback, pattern=r"^uaall:"))

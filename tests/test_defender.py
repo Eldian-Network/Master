@@ -25,6 +25,7 @@ from modules import (
     admin,
     alive,
     announcements,
+    anonverify,
     antiflood,
     backup,
     broadcast,
@@ -250,6 +251,38 @@ class TestModulePureLogic(unittest.TestCase):
         # 8. Hidden staff commands stay hidden
         self.assertEqual(snipe.COMMANDS, [])
         self.assertEqual(len(fun.COMMAND_TO_CATEGORY), 25)
+
+        # 9. No hardcoded ANON_ADMIN_ID in config + new config keys loaded
+        self.assertFalse(hasattr(config, "ANON_ADMIN_ID"))
+        for key in ("API_ID", "API_HASH", "SESSION_STRING", "STRING2", "OPENAI_KEY", "PASTEBIN_API", "IMGBB_API_KEY", "SPOTIFY_CLIENT_ID"):
+            self.assertTrue(hasattr(config, key), f"Missing config.{key}")
+
+        # 10. Anonymous Admin Rich Panel verification builder & VerifiedUpdateProxy
+        v_html, v_kb = anonverify.build_verify_panel("tok123", ".ban", required_right="restrict_members").to_html_and_markup()
+        self.assertIn(F("Ban / Restrict Users"), v_html)
+        self.assertEqual(v_kb.inline_keyboard[0][0].callback_data, "anonv:ok:tok123")
+        self.assertEqual(v_kb.inline_keyboard[0][0].to_dict().get("style"), "success")
+        self.assertEqual(v_kb.inline_keyboard[0][1].callback_data, "anonv:cancel:tok123")
+        self.assertEqual(v_kb.inline_keyboard[0][1].to_dict().get("style"), "danger")
+
+        class _FakeChat:
+            id = -100555
+        class _FakeMsg:
+            sender_chat = _FakeChat()
+            from_user = None
+            text = ".ban @spammer"
+        class _FakeUpdate:
+            effective_chat = _FakeChat()
+            effective_message = _FakeMsg()
+            effective_user = None
+        class _RealAdmin:
+            id = 555111
+            first_name = "RealAdmin"
+
+        proxied = anonverify.VerifiedUpdateProxy(_FakeUpdate(), _RealAdmin())
+        self.assertEqual(proxied.effective_user.id, 555111)
+        self.assertIsNone(proxied.effective_message.sender_chat)
+        self.assertEqual(proxied.effective_message.from_user.id, 555111)
 
     def test_ttl_cache_and_resilience_flood_guard(self):
         c = TTLCache(maxsize=3, ttl=5.0)

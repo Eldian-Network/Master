@@ -38,7 +38,7 @@ BOT_NAME: str = os.getenv("BOT_NAME", "Nobara Kugisaki").strip()
 BOT_VERSION: str = os.getenv("BOT_VERSION", "3.0.0-PTB").strip()
 
 # ───────────────────────── LOCAL MONGODB ─────────────────────────
-MONGO_URI: str = os.getenv("MONGO_URI", "mongodb://localhost:27017").strip()
+MONGO_URI: str = (os.getenv("MONGODB_URI") or os.getenv("MONGO_URI") or "mongodb://localhost:27017").strip()
 MONGO_DB: str = os.getenv("MONGO_DB", "group_defender_bot").strip()
 OLD_NOBARA_DB: str = os.getenv("OLD_NOBARA_DB", "Nobara").strip()
 AUTO_MIGRATE_NOBARA: bool = os.getenv("AUTO_MIGRATE_NOBARA", "0") == "1"
@@ -49,9 +49,22 @@ DATABASE_NAME: str = MONGO_DB
 # ───────────────────────── ROLES & IDS ─────────────────────────
 BOT_OWNER_ID: int = _int_env("BOT_OWNER_ID", 8373739674)
 OWNER_ID: int = BOT_OWNER_ID
-ANON_ADMIN_ID: int = 1087968824
 OWNERS: set[int] = _int_set("OWNERS", (BOT_OWNER_ID, 7392339658))
 DEVS: set[int] = _int_set("DEVS", (BOT_OWNER_ID, 7392339658))
+
+# ───────────────────────── API KEYS & EXTERNAL INTEGRATIONS ─────────────────────────
+API_ID: int = _int_env("API_ID", 0)
+API_HASH: str = os.getenv("API_HASH", "").strip()
+SESSION_STRING: str = os.getenv("SESSION_STRING", "").strip()
+STRING2: str = os.getenv("STRING2", "").strip()
+API_KEY: str = os.getenv("API_KEY", "").strip()
+ARQ_API_KEY: str = os.getenv("ARQ_API_KEY", "").strip()
+OPENAI_KEY: str = os.getenv("OPENAI_KEY", "").strip()
+MOVIE_API_KEY: str = os.getenv("MOVIE_API_KEY", "").strip()
+LYRICS_GENIUS_TOKEN: str = os.getenv("LYRICS_GENIUS_TOKEN", "").strip()
+APIFY_TOKEN: str = os.getenv("APIFY_TOKEN", "").strip()
+SPOTIFY_CLIENT_ID: str = os.getenv("SPOTIFY_CLIENT_ID", "").strip()
+SPOTIFY_CLIENT_SECRET: str = os.getenv("SPOTIFY_CLIENT_SECRET", "").strip()
 
 # ───────────────────────── MEDIA / UPLOADER / EFFECTS ─────────────────────────
 PRIVATE_MESSAGE_EFFECT_ID: str = os.getenv("PRIVATE_MESSAGE_EFFECT_ID", "5159385139981059251").strip()

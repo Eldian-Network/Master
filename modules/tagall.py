@@ -149,8 +149,8 @@ async def cancel_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 def register(app):
-    dual_command(app, ["tagall", "etagall"], tagall_cmd, group_only=False)
-    dual_command(app, "cancel", cancel_cmd, group_only=True)
+    dual_command(app, ["tagall", "etagall"], tagall_cmd, group_only=False, anon_verify=True)
+    dual_command(app, "cancel", cancel_cmd, group_only=True, anon_verify=True)
     app.add_handler(
         MessageHandler(filters.Regex(re.compile(r"^@(?:all|eall)(?:\s|$)", re.I)) & filters.ChatType.GROUPS, tagall_cmd)
     )

@@ -15,6 +15,7 @@ from modules import (
     admin,
     alive,
     announcements,
+    anonverify,
     antiflood,
     backup,
     broadcast,
@@ -176,6 +177,7 @@ def build_application(token: str | None = None) -> Application:
 
     # Register all modules (each watcher owns a strictly disjoint handler group)
     panels.register(app)
+    anonverify.register(app)
     alive.register(app)
     stats.register(app)
     roleassign.register(app)

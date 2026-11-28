@@ -511,7 +511,7 @@ async def say(
         raise
 
 
-# ───────────────────────── DUAL COMMAND (/cmd AND .cmd) WITH THROTTLE ─────────────────────────
+# ───────────────────────── DUAL COMMAND (/cmd AND .cmd) WITH THROTTLE & ANON VERIFY ─────────────────────────
 def dual_command(
     app: Application,
     name: str | list[str],
@@ -519,11 +519,28 @@ def dual_command(
     *,
     group: int = 0,
     group_only: bool = False,
+    anon_verify: bool = False,
+    anon_right: str | None = None,
+    anon_owner: bool = False,
 ):
-    """Register both /<cmd> and .<cmd> handlers with per-user anti-flood throttling."""
+    """Register both /<cmd> and .<cmd> handlers with per-user anti-flood throttling
+    and automatic Rich Panel Anonymous Admin verification when enabled."""
     names = [name] if isinstance(name, str) else list(name)
+    needs_anon_verify = bool(anon_verify or anon_right or anon_owner)
 
-    async def _throttled(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    async def _wrapped(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        if needs_anon_verify and is_anon_admin(update):
+            from modules.anonverify import request_anon_verification
+
+            await request_anon_verification(
+                update,
+                ctx,
+                callback=callback,
+                required_right=anon_right,
+                owner_only=anon_owner,
+            )
+            return
+
         user = update.effective_user
         if user and not is_bot_owner(user.id) and not is_dev(user.id):
             if not CMD_THROTTLE.allow(user.id):
@@ -531,7 +548,7 @@ def dual_command(
         await callback(update, ctx)
 
     cmd_filter = filters.ChatType.GROUPS if group_only else None
-    app.add_handler(CommandHandler(names, _throttled, filters=cmd_filter), group=group)
+    app.add_handler(CommandHandler(names, _wrapped, filters=cmd_filter), group=group)
 
     joined = "|".join(re.escape(n) for n in names)
     dot_re = re.compile(rf"^\.(?:{joined})(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
@@ -551,7 +568,7 @@ def dual_command(
                 return
         rest = (m.group(1) or "").strip()
         ctx.args = rest.split() if rest else []
-        await _throttled(update, ctx)
+        await _wrapped(update, ctx)
 
     msg_filter = filters.TEXT & filters.Regex(dot_re) & filters.UpdateType.MESSAGE
     if group_only:
@@ -648,10 +665,21 @@ def is_anon_admin(update: Update) -> bool:
     return bool(msg.sender_chat and msg.sender_chat.id == chat.id)
 
 
-def anon_guard(fn: Callable) -> Callable:
-    """Wrapper preserving handler signature (allows anonymous admins cleanly)."""
+def anon_guard(fn: Callable, *, right: str | None = None, owner_only: bool = False) -> Callable:
+    """Wrap a non-dual_command handler so anonymous admins get Rich Panel verification."""
     @wraps(fn)
     async def _wrapped(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        if is_anon_admin(update):
+            from modules.anonverify import request_anon_verification
+
+            await request_anon_verification(
+                update,
+                ctx,
+                callback=fn,
+                required_right=right,
+                owner_only=owner_only,
+            )
+            return
         return await fn(update, ctx)
     return _wrapped
 

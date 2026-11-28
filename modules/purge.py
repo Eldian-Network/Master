@@ -10,7 +10,7 @@ from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import Application, ContextTypes, MessageHandler, filters
 
 import config
-from common import T, esc, is_anon_admin, is_bot_owner
+from common import T, anon_guard, esc, is_anon_admin, is_bot_owner
 
 log = logging.getLogger("purge")
 
@@ -191,11 +191,23 @@ async def del_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 def register(app: Application):
     app.add_handler(
-        MessageHandler(filters.Regex(r"^[./]purge(?:@\w+)?$") & filters.ChatType.GROUPS, purge_cmd, block=False)
+        MessageHandler(
+            filters.Regex(r"^[./]purge(?:@\w+)?$") & filters.ChatType.GROUPS,
+            anon_guard(purge_cmd, right="delete_messages"),
+            block=False,
+        )
     )
     app.add_handler(
-        MessageHandler(filters.Regex(r"^[./]spurge(?:@\w+)?$") & filters.ChatType.GROUPS, spurge_cmd, block=False)
+        MessageHandler(
+            filters.Regex(r"^[./]spurge(?:@\w+)?$") & filters.ChatType.GROUPS,
+            anon_guard(spurge_cmd, right="delete_messages"),
+            block=False,
+        )
     )
     app.add_handler(
-        MessageHandler(filters.Regex(r"^[./](?:del|dly)(?:@\w+)?$") & filters.ChatType.GROUPS, del_cmd, block=False)
+        MessageHandler(
+            filters.Regex(r"^[./](?:del|dly)(?:@\w+)?$") & filters.ChatType.GROUPS,
+            anon_guard(del_cmd, right="delete_messages"),
+            block=False,
+        )
     )

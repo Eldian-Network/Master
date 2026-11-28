@@ -658,9 +658,9 @@ async def admin_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 def register(app):
-    dual_command(app, "promote", promote_cmd, group_only=True)
-    dual_command(app, "fullpromote", fullpromote_cmd, group_only=True)
-    dual_command(app, "demote", demote_cmd, group_only=True)
-    dual_command(app, ["title", "settitle"], title_cmd, group_only=True)
+    dual_command(app, "promote", promote_cmd, group_only=True, anon_right="promote_members")
+    dual_command(app, "fullpromote", fullpromote_cmd, group_only=True, anon_right="promote_members")
+    dual_command(app, "demote", demote_cmd, group_only=True, anon_right="promote_members")
+    dual_command(app, ["title", "settitle"], title_cmd, group_only=True, anon_right="promote_members")
     dual_command(app, ["admins", "adminlist"], admins_cmd, group_only=True)
     app.add_handler(CallbackQueryHandler(admin_cb, pattern=r"^adm:"))

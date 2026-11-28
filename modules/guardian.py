@@ -30,7 +30,6 @@ from common import (
 log = logging.getLogger("guardian")
 
 BOT_OWNER_ID = config.BOT_OWNER_ID
-ANON_ADMIN_ID = config.ANON_ADMIN_ID
 
 HELP_TXT = (
     "<b>🛡 Guardian — Media &amp; Edit Defender</b>\n\n"
@@ -334,30 +333,6 @@ async def permit_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not msg or not chat or not user or chat.type == ChatType.PRIVATE:
         return
 
-    if user.id == ANON_ADMIN_ID:
-        target, _ = await resolve_target(update, ctx)
-        if not target:
-            await say(ctx, chat.id, T("<blockquote>❌ Invalid format or no target. Reply, ID, or @username.</blockquote>"), reply_to=msg.message_id)
-            return
-        target_name = html.escape(target.first_name or "User")[:32]
-        panel = rp.quick_panel(
-            "Anonymous Admin Detected",
-            "Only the real group owner can approve permits. Tap the button below to verify.",
-            buttons=[
-                rp.row(
-                    rp.btn(
-                        "🟢 prove owner",
-                        f"anonperm|{chat.id}|{target.id}|{target_name}",
-                        style="success",
-                        icon=config.MAIN_OWNER_EMOJI_ID,
-                    )
-                )
-            ],
-            fallback_emoji="⚠️",
-        )
-        await rp.send_panel(ctx, chat.id, panel, reply_to=msg.message_id)
-        return
-
     if not await is_group_owner(ctx, chat.id, user.id):
         await say(ctx, chat.id, T("<blockquote>⚠️ Only the <b>group owner</b> or <b>bot owner</b> can use this.</blockquote>"), reply_to=msg.message_id)
         return
@@ -381,30 +356,6 @@ async def permit_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def unpermit_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
     if not msg or not chat or not user or chat.type == ChatType.PRIVATE:
-        return
-
-    if user.id == ANON_ADMIN_ID:
-        target, _ = await resolve_target(update, ctx)
-        if not target:
-            await say(ctx, chat.id, T("<blockquote>❌ Invalid format or no target. Reply, ID, or @username.</blockquote>"), reply_to=msg.message_id)
-            return
-        target_name = html.escape(target.first_name or "User")[:32]
-        panel = rp.quick_panel(
-            "Anonymous Admin Detected",
-            "Only the real group owner can remove permits. Tap the button below to verify.",
-            buttons=[
-                rp.row(
-                    rp.btn(
-                        "🟢 prove owner",
-                        f"anonunperm|{chat.id}|{target.id}|{target_name}",
-                        style="success",
-                        icon=config.MAIN_OWNER_EMOJI_ID,
-                    )
-                )
-            ],
-            fallback_emoji="⚠️",
-        )
-        await rp.send_panel(ctx, chat.id, panel, reply_to=msg.message_id)
         return
 
     if not await is_group_owner(ctx, chat.id, user.id):
@@ -432,25 +383,6 @@ async def permitlist_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not msg or not chat or not user or chat.type == ChatType.PRIVATE:
         return
 
-    if user.id == ANON_ADMIN_ID:
-        panel = rp.quick_panel(
-            "Anonymous Admin Detected",
-            "Only the real group owner can view the permit list. Tap to verify.",
-            buttons=[
-                rp.row(
-                    rp.btn(
-                        "🟢 prove owner",
-                        f"anonlist|{chat.id}",
-                        style="success",
-                        icon=config.MAIN_OWNER_EMOJI_ID,
-                    )
-                )
-            ],
-            fallback_emoji="⚠️",
-        )
-        await rp.send_panel(ctx, chat.id, panel, reply_to=msg.message_id)
-        return
-
     if not await is_group_owner(ctx, chat.id, user.id):
         await say(ctx, chat.id, T("<blockquote>⚠️ Only the <b>group owner</b> or <b>bot owner</b> can use this.</blockquote>"), reply_to=msg.message_id)
         return
@@ -468,59 +400,6 @@ async def permitlist_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         fallback_emoji="🛡",
     )
     await rp.send_panel(ctx, chat.id, panel, reply_to=msg.message_id)
-
-
-async def anon_verify_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not query or not query.data:
-        return
-    data = query.data.split("|")
-    action = data[0]
-    chat_id = int(data[1])
-    real_owner_id = await get_real_group_owner_id(ctx, chat_id)
-    if query.from_user.id != real_owner_id and query.from_user.id not in config.OWNERS:
-        await query.answer("❌ Only the real group owner can approve this!", show_alert=True)
-        return
-    await query.answer()
-
-    if action == "anonperm":
-        target_id = int(data[2])
-        target_name = data[3]
-        await dbase.guardian_permit_add(chat_id, target_id, target_name)
-        invalidate_cache(chat_id)
-        panel = rp.quick_panel(
-            "Permit Approved",
-            f"✅ Approved by owner. {mention(target_id, target_name)} is now <b>permitted</b>.",
-            fallback_emoji="🛡",
-        )
-        await rp.edit_panel(query, panel)
-    elif action == "anonunperm":
-        target_id = int(data[2]) if data[2] != "0" else None
-        target_name = data[3] if len(data) > 3 else ""
-        removed = await dbase.guardian_permit_remove(chat_id, target_id) if target_id else False
-        invalidate_cache(chat_id)
-        body = (
-            f"✅ Approved by owner. <b>{html.escape(target_name or str(target_id))}</b> is no longer permitted."
-            if removed
-            else f"ℹ️ Approved by owner. <b>{html.escape(target_name or str(target_id))}</b> wasn't in the list."
-        )
-        await rp.edit_panel(query, rp.quick_panel("Permit Updated", body, fallback_emoji="🛡"))
-    elif action == "anonlist":
-        cfg = await _cached_guardian_get(chat_id, use_cache=False) or {}
-        users = cfg.get("permitted_users", [])
-        if not users:
-            await rp.edit_panel(query, rp.quick_panel("Permitted Users", "No permitted users in this chat.", fallback_emoji="🛡"))
-            return
-        lines = [f"{i}. {html.escape(str(u.get('name', 'Unknown')))} — <code>{u.get('id', 'N/A')}</code>" for i, u in enumerate(users, 1)]
-        await rp.edit_panel(
-            query,
-            rp.quick_panel(
-                "Permitted Users",
-                "\n".join(lines),
-                buttons=[rp.row(rp.btn("Close", "ui:close", style="danger", icon=config.NAV_CLOSE_EMOJI_ID))],
-                fallback_emoji="🛡",
-            ),
-        )
 
 
 # ─────────────────── DELAYED DELETION ENGINE ───────────────────
@@ -695,14 +574,13 @@ async def _guardian_watcher(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 def register(app):
-    dual_command(app, "setdelay", setdelay_cmd)
-    dual_command(app, "editdelay", editdelay_cmd)
-    dual_command(app, "mediadelay", mediadelay_cmd)
-    dual_command(app, "guard", guard_cmd)
-    dual_command(app, "permit", permit_cmd)
-    dual_command(app, "unpermit", unpermit_cmd)
-    dual_command(app, "permitlist", permitlist_cmd)
-    app.add_handler(CallbackQueryHandler(anon_verify_callback, pattern=r"^anon(perm|unperm|list)\|"))
+    dual_command(app, "setdelay", setdelay_cmd, group_only=True, anon_right="delete_messages")
+    dual_command(app, "editdelay", editdelay_cmd, group_only=True, anon_right="delete_messages")
+    dual_command(app, "mediadelay", mediadelay_cmd, group_only=True, anon_right="delete_messages")
+    dual_command(app, "guard", guard_cmd, group_only=True, anon_right="delete_messages")
+    dual_command(app, "permit", permit_cmd, group_only=True, anon_owner=True)
+    dual_command(app, "unpermit", unpermit_cmd, group_only=True, anon_owner=True)
+    dual_command(app, "permitlist", permitlist_cmd, group_only=True, anon_owner=True)
     app.add_handler(CallbackQueryHandler(guard_cb, pattern=r"^guard:"))
     app.add_handler(
         MessageHandler(filters.ChatType.GROUPS & filters.ALL, _guardian_watcher),
