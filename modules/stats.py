@@ -87,7 +87,7 @@ async def build_stats_panel(ctx: ContextTypes.DEFAULT_TYPE) -> rp.RichPanel:
         f"• Handled Errors: {res['errors_total']:,}\n\n"
         f"⚙️ Runtime\n"
         f"• Python: {platform.python_version()} • PTB: {telegram.__version__} • RAM: {_memory_mb()} MB\n"
-        f"• NudeNet: {'ready' if nsfw.model_ready() else 'not installed'} • Classifier: {nsfw.clf_state()}\n"
+        f"• Nsfw: {'ready' if nsfw.model_ready() else 'not installed'} • Classifier: {nsfw.clf_state()}\n"
         f"• FFmpeg: {'yes' if shutil.which('ffmpeg') else 'no'} • Broadcast: {'running' if bcast_active else 'idle'}"
     )
 
