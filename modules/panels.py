@@ -40,6 +40,7 @@ from modules import (
     userinfo,
     welcome,
     wordfilter,
+    wordseek,
 )
 
 log = logging.getLogger("panels")
@@ -62,6 +63,7 @@ HELP_SECTIONS: list[tuple[str, str, str, str]] = [
     ("logchannel", "Log Channel", config.MODULE_EMOJI["log channel"], logchannel.HELP_TXT),
     ("couple", "Couple & Waifu", config.MODULE_EMOJI["fun"], couple.HELP_TXT),
     ("fun", "Fun & Reactions", config.MODULE_EMOJI["fun"], fun.HELP_TXT),
+    ("wordseek", "WordSeek", config.MODULE_EMOJI["wordseek"], wordseek.HELP_TXT),
     ("music", "Music Player", config.HELP_EMOJI_IDS[0], music.HELP_TXT),
     ("uploader", "Uploader", config.MODULE_EMOJI["quotly"], uploader.HELP_TXT),
     ("tagall", "Tag All", config.NAV_NEXT_EMOJI_ID, tagall.HELP_TXT),

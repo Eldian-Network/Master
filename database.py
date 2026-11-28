@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from pymongo import AsyncMongoClient
@@ -38,6 +39,8 @@ announcements_col = None
 couples_col = None
 waifus_col = None
 user_info_col = None
+wordseek_scores = None
+wordseek_history = None
 
 # Hot-path read caches (invalidated immediately on writes) -> dramatically cuts DB load at 100k msg/min
 _CFG_CACHE = TTLCache(maxsize=10000, ttl=30.0)
@@ -63,6 +66,7 @@ async def init_db(uri: str | None = None, db_name: str | None = None) -> None:
     global antiflood, cleancommand, filters_col, nightmode, logchannel
     global locks_col, approved_col, system_meta
     global announcements_col, couples_col, waifus_col, user_info_col
+    global wordseek_scores, wordseek_history
 
     target_uri = uri or config.MONGO_URI
     target_db = db_name or config.MONGO_DB
@@ -98,6 +102,8 @@ async def init_db(uri: str | None = None, db_name: str | None = None) -> None:
     couples_col = _db["couples"]
     waifus_col = _db["waifus"]
     user_info_col = _db["user_info"]
+    wordseek_scores = _db["wordseek_scores"]
+    wordseek_history = _db["wordseek_history"]
 
     await _client.admin.command("ping")
 
@@ -126,6 +132,10 @@ async def init_db(uri: str | None = None, db_name: str | None = None) -> None:
     await couples_col.create_index("chat_id", unique=True)
     await waifus_col.create_index([("chat_id", 1), ("user_id", 1)], unique=True)
     await user_info_col.create_index("user_id", unique=True)
+    await wordseek_scores.create_index([("chat_id", 1), ("length", 1), ("ts", -1)])
+    await wordseek_scores.create_index([("length", 1), ("ts", -1)])
+    await wordseek_scores.create_index([("chat_id", 1), ("user_id", 1)])
+    await wordseek_history.create_index("chat_id", unique=True)
 
     log.info("Connected to local MongoDB: %s / %s (pool=%d)", target_uri, target_db, config.MONGO_MAX_POOL)
 
@@ -946,6 +956,122 @@ async def save_user_info(
 async def get_user_custom_info(user_id: int) -> dict[str, Any] | None:
     _ensure_db()
     return await user_info_col.find_one({"user_id": int(user_id)})
+
+
+# ───────────────────────── WORDSEEK GAME ─────────────────────────
+async def wordseek_get_history(chat_id: int) -> list[str]:
+    _ensure_db()
+    doc = await wordseek_history.find_one({"chat_id": int(chat_id)}, {"words": 1})
+    return list(doc.get("words") or []) if doc else []
+
+
+async def wordseek_add_history(chat_id: int, word: str) -> None:
+    _ensure_db()
+    await wordseek_history.update_one(
+        {"chat_id": int(chat_id)},
+        {"$push": {"words": word}, "$set": {"updated_at": time.time()}},
+        upsert=True,
+    )
+
+
+async def wordseek_reset_history(chat_id: int, keep_recent: list[str]) -> None:
+    _ensure_db()
+    await wordseek_history.update_one(
+        {"chat_id": int(chat_id)},
+        {"$set": {"words": list(keep_recent), "updated_at": time.time()}},
+        upsert=True,
+    )
+
+
+async def wordseek_add_score(
+    chat_id: int, user_id: int, user_name: str, points: int, length: int
+) -> None:
+    _ensure_db()
+    await wordseek_scores.insert_one(
+        {
+            "chat_id": int(chat_id),
+            "user_id": int(user_id),
+            "name": user_name or "Player",
+            "points": int(points),
+            "length": int(length),
+            "ts": time.time(),
+        }
+    )
+
+
+def _wordseek_cutoff(tkey: str) -> float | None:
+    now = datetime.now(timezone.utc)
+    if tkey == "today":
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        return start.timestamp()
+    if tkey == "week":
+        return (now - timedelta(days=7)).timestamp()
+    if tkey == "month":
+        return (now - timedelta(days=30)).timestamp()
+    if tkey == "year":
+        return (now - timedelta(days=365)).timestamp()
+    return None
+
+
+async def wordseek_get_leaderboard(
+    chat_id: int,
+    tkey: str = "all",
+    limit: int = 10,
+    length: int = 5,
+    scope: str = "chat",
+) -> list[dict[str, Any]]:
+    _ensure_db()
+    match: dict[str, Any] = {"length": int(length)}
+    if scope == "chat":
+        match["chat_id"] = int(chat_id)
+    cutoff = _wordseek_cutoff(tkey)
+    if cutoff is not None:
+        match["ts"] = {"$gte": cutoff}
+
+    pipeline = [
+        {"$match": match},
+        {"$sort": {"ts": -1}},
+        {
+            "$group": {
+                "_id": "$user_id",
+                "name": {"$first": "$name"},
+                "score": {"$sum": "$points"},
+            }
+        },
+        {"$sort": {"score": -1}},
+        {"$limit": int(limit)},
+    ]
+    cursor = await wordseek_scores.aggregate(pipeline)
+    docs = await cursor.to_list(length=int(limit))
+    return [
+        {
+            "user_id": int(d["_id"]),
+            "name": str(d.get("name") or "Unknown"),
+            "score": int(d.get("score") or 0),
+        }
+        for d in docs
+    ]
+
+
+async def wordseek_get_user_score(chat_id: int, user_id: int) -> int:
+    _ensure_db()
+    pipeline = [
+        {"$match": {"chat_id": int(chat_id), "user_id": int(user_id)}},
+        {"$group": {"_id": None, "total": {"$sum": "$points"}}},
+    ]
+    cursor = await wordseek_scores.aggregate(pipeline)
+    docs = await cursor.to_list(length=1)
+    return int(docs[0]["total"]) if docs else 0
+
+
+async def wordseek_get_users_count() -> int:
+    _ensure_db()
+    return int(await users.count_documents({}))
+
+
+async def wordseek_get_groups_count() -> int:
+    _ensure_db()
+    return int(await groups.count_documents({}))
 
 
 # ───────────────────────── LEGACY NOBARA DB MIGRATION ─────────────────────────

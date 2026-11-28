@@ -51,6 +51,8 @@ BOT_OWNER_ID: int = _int_env("BOT_OWNER_ID", 8373739674)
 OWNER_ID: int = BOT_OWNER_ID
 OWNERS: set[int] = _int_set("OWNERS", (BOT_OWNER_ID, 7392339658))
 DEVS: set[int] = _int_set("DEVS", (BOT_OWNER_ID, 7392339658))
+ADMIN_USERS: set[int] = _int_set("ADMIN_USERS", tuple(OWNERS | DEVS))
+SUGGESTIONS_CHANNEL: str = os.getenv("SUGGESTIONS_CHANNEL", "").strip()
 
 # ───────────────────────── API KEYS & EXTERNAL INTEGRATIONS ─────────────────────────
 API_ID: int = _int_env("API_ID", 0)
@@ -153,6 +155,7 @@ NSFW_GROUP: int = 41
 BACKUP_CHANNEL_GROUP: int = 45
 WELCOME_GROUP: int = 50
 ANNOUNCEMENTS_GROUP: int = 52
+WORDSEEK_GROUP: int = 55
 LOGCHANNEL_POST_GROUP: int = 95
 LOGCHANNEL_FWD_GROUP: int = 96
 TRACKER_GROUP: int = 97

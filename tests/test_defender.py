@@ -51,7 +51,9 @@ from modules import (
     userinfo,
     welcome,
     wordfilter,
+    wordseek,
 )
+import words
 
 
 class TestFontAndRichPanel(unittest.TestCase):
@@ -189,6 +191,7 @@ class TestModulePureLogic(unittest.TestCase):
             config.NSFW_GROUP,
             config.WELCOME_GROUP,
             config.ANNOUNCEMENTS_GROUP,
+            config.WORDSEEK_GROUP,
             config.LOGCHANNEL_POST_GROUP,
             config.LOGCHANNEL_FWD_GROUP,
             config.TRACKER_GROUP,
@@ -342,6 +345,22 @@ class TestModulePureLogic(unittest.TestCase):
         self.assertEqual(startlogs.COMMANDS, [])
         self.assertEqual(broadcast.COMMANDS, [])
         self.assertIn("log channel", config.MODULE_EMOJI)
+
+        # WordSeek game logic, Rich Table leaderboard & words.py API
+        self.assertEqual(wordseek.get_guess_result("apple", "apple"), "🟩🟩🟩🟩🟩")
+        self.assertEqual(wordseek.get_guess_result("pleap", "apple"), "🟨🟨🟨🟨🟨")
+        self.assertEqual(wordseek.get_guess_result("zzzzz", "apple"), "🟥🟥🟥🟥🟥")
+        self.assertEqual(wordseek.calculate_points(5, 1), 20)
+        self.assertEqual(wordseek.calculate_points(30, 5), 1)
+        self.assertNotEqual(wordseek.to_math_bold("APPLE"), "APPLE")
+        kb = wordseek._lb_keyboard("chat", 5, "all")
+        self.assertEqual(len(kb.inline_keyboard), 2)
+        self.assertEqual(kb.inline_keyboard[0][1].to_dict().get("icon_custom_emoji_id"), wordseek.LB_EMOJI_ID)
+        card = wordseek._lb_rich_card([{"user_id": 1, "name": "Alice", "score": 120}], "chat", 5, "all")
+        self.assertEqual(card["blocks"][1]["type"], "table")
+        self.assertTrue(callable(words.is_valid_word))
+        self.assertTrue(callable(words.is_near_word))
+        self.assertIn("wordseek", [k for k, *_ in panels.HELP_SECTIONS])
 
 
 class TestResilienceAsync(unittest.IsolatedAsyncioTestCase):

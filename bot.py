@@ -43,6 +43,7 @@ from modules import (
     userinfo,
     welcome,
     wordfilter,
+    wordseek,
 )
 from resilience import RATE_LIMITER, global_error_handler
 
@@ -123,6 +124,7 @@ async def _post_init(app: Application) -> None:
         *logchannel.COMMANDS,
         *couple.COMMANDS,
         *fun.COMMANDS,
+        *wordseek.COMMANDS,
         *music.COMMANDS,
         *uploader.COMMANDS,
         *tagall.COMMANDS,
@@ -200,6 +202,7 @@ def build_application(token: str | None = None) -> Application:
     announcements.register(app)
     couple.register(app)
     fun.register(app)
+    wordseek.register(app)
     music.register(app)
     uploader.register(app)
     tagall.register(app)
