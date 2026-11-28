@@ -1,16 +1,23 @@
 """Main entrypoint for the Group Defender Bot (PTB v22 + Local MongoDB + Max-Tier Flood Guard)."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import sys
+import time
+from contextlib import suppress
+from datetime import datetime, timedelta, timezone
 
-from telegram import BotCommand, Update
+from telegram import BotCommand, Update, __version__ as PTB_VERSION
 from telegram.constants import ChatType
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, ApplicationBuilder, ContextTypes, MessageHandler, filters
 
 import config
 import database as dbase
+import rich_panel as rp
 from cache import TTLCache
+from common import esc
 from modules import (
     admin,
     alive,
@@ -61,6 +68,73 @@ log = logging.getLogger("bot")
 _TRACKED_USERS = TTLCache(maxsize=60000, ttl=300.0)
 _TRACKED_GROUPS = TTLCache(maxsize=20000, ttl=300.0)
 _TRACKED_PAIRS = TTLCache(maxsize=100000, ttl=600.0)
+_BOOT_TIME: float = time.time()
+IST = timezone(timedelta(hours=5, minutes=30), "IST")
+
+
+def _now_ist() -> str:
+    return datetime.now(IST).strftime("%d %b %Y, %I:%M:%S %p IST")
+
+
+def _fmt_uptime(secs: float) -> str:
+    total = max(0, int(secs))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, s = divmod(rem, 60)
+    parts: list[str] = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    if mins:
+        parts.append(f"{mins}m")
+    parts.append(f"{s}s")
+    return " ".join(parts)
+
+
+async def _log_lifecycle(app: Application, title: str, body: str, fallback_emoji: str = "✨") -> None:
+    """Send a Rich Panel bot lifecycle event (Start / Restart / Stop) to LOG_CHANNEL."""
+    if not config.LOG_CHANNEL:
+        return
+    try:
+        await rp.send_panel(
+            app,
+            config.LOG_CHANNEL,
+            rp.quick_panel(title, body, fallback_emoji=fallback_emoji, include_footer=True),
+        )
+    except Exception as e:
+        log.warning("Failed sending lifecycle log (%s) to LOG_CHANNEL %s: %s", title, config.LOG_CHANNEL, e)
+
+
+async def _forward_dm_to_owners(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Forward every private message received by the bot as-is to all Owner IDs' DM."""
+    if not config.FORWARD_DM_TO_OWNER:
+        return
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or chat.type != ChatType.PRIVATE:
+        return
+    if user and (user.is_bot or user.id in config.OWNERS):
+        return
+    for owner_id in sorted(config.OWNERS):
+        if owner_id == chat.id:
+            continue
+        try:
+            await ctx.bot.forward_message(
+                chat_id=owner_id,
+                from_chat_id=chat.id,
+                message_id=msg.message_id,
+            )
+        except BadRequest:
+            with suppress(TelegramError):
+                await ctx.bot.copy_message(
+                    chat_id=owner_id,
+                    from_chat_id=chat.id,
+                    message_id=msg.message_id,
+                )
+        except TelegramError as e:
+            log.debug("DM forward to owner %s failed: %s", owner_id, e)
 
 
 async def _track_users_and_groups(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -85,6 +159,8 @@ async def _track_users_and_groups(update: Update, ctx: ContextTypes.DEFAULT_TYPE
 
 
 async def _post_init(app: Application) -> None:
+    global _BOOT_TIME
+    _BOOT_TIME = time.time()
     await dbase.init_db()
     if config.AUTO_RESTORE_LEGACY:
         try:
@@ -100,7 +176,39 @@ async def _post_init(app: Application) -> None:
     await global_actions.load_global_caches()
     await guardian.restore_pending_deletions(app)
     await nightmode.start(app)
-    await backup.start(app)
+    restart_state = await backup.start(app)
+
+    # Log Start or Restart event in LOG_CHANNEL
+    users_cnt = groups_cnt = 0
+    with suppress(Exception):
+        users_cnt = await dbase.count_users()
+        groups_cnt = await dbase.count_groups()
+
+    if restart_state:
+        took = float(restart_state.get("took") or 0.0)
+        by_name = restart_state.get("by_name")
+        by_id = restart_state.get("by_id")
+        pull_note = restart_state.get("pull_note") or ""
+        body = (
+            f"• <b>Bot:</b> @{esc(me.username or '')} (<code>{me.id}</code>)\n"
+            f"• <b>Reboot Time:</b> <code>{took:.1f}s</code>\n"
+            f"• <b>Database:</b> <b>{users_cnt:,}</b> users • <b>{groups_cnt:,}</b> groups\n"
+            f"• <b>Time:</b> <code>{_now_ist()}</code>"
+        )
+        if by_name or by_id:
+            body += f"\n• <b>Triggered By:</b> {esc(by_name or str(by_id))} (<code>{by_id}</code>)"
+        if pull_note:
+            body += f"\n• <b>Git:</b> <code>{esc(pull_note)}</code>"
+        await _log_lifecycle(app, f"{config.BOT_NAME} Restarted", body, fallback_emoji="✨")
+    else:
+        py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+        body = (
+            f"• <b>Bot:</b> @{esc(me.username or '')} (<code>{me.id}</code>)\n"
+            f"• <b>Database:</b> <b>{users_cnt:,}</b> users • <b>{groups_cnt:,}</b> groups\n"
+            f"• <b>Runtime:</b> <code>Python {py_ver} • PTB {PTB_VERSION}</code>\n"
+            f"• <b>Time:</b> <code>{_now_ist()}</code>"
+        )
+        await _log_lifecycle(app, f"{config.BOT_NAME} Started", body, fallback_emoji="✨")
 
     # Register slash commands with Telegram menu (broadcast, startlogs, snipe stay hidden)
     all_cmds = [
@@ -147,6 +255,18 @@ async def _post_init(app: Application) -> None:
 
 
 async def _post_shutdown(app: Application) -> None:
+    me = app.bot_data.get("me")
+    uname = f"@{esc(me.username)}" if me and getattr(me, "username", None) else esc(config.BOT_NAME)
+    stop_body = (
+        f"• <b>Bot:</b> {uname}\n"
+        f"• <b>Uptime:</b> <code>{_fmt_uptime(time.time() - _BOOT_TIME)}</code>\n"
+        f"• <b>Time:</b> <code>{_now_ist()}</code>"
+    )
+    with suppress(Exception):
+        await asyncio.wait_for(
+            _log_lifecycle(app, f"{config.BOT_NAME} Stopped", stop_body, fallback_emoji="🔥"),
+            timeout=5.0,
+        )
     await nightmode.stop(app)
     await backup.stop(app)
     await dbase.close_db()
@@ -216,6 +336,12 @@ def build_application(token: str | None = None) -> Application:
     fonts.register(app)
     logchannel.register(app)
     cleancommand.register(app)
+
+    # Forward every private DM received by the bot as-is to Owner IDs
+    app.add_handler(
+        MessageHandler(filters.ChatType.PRIVATE & ~filters.UpdateType.EDITED, _forward_dm_to_owners),
+        group=config.DM_FORWARD_GROUP,
+    )
 
     # TTL-throttled user & group tracker
     app.add_handler(MessageHandler(filters.ALL, _track_users_and_groups), group=config.TRACKER_GROUP)

@@ -238,6 +238,7 @@ class TestModulePureLogic(unittest.TestCase):
             config.WORDSEEK_GROUP,
             config.REQUEST_JOIN_GROUP,
             config.REQUEST_DM_GROUP,
+            config.DM_FORWARD_GROUP,
             config.LOGCHANNEL_POST_GROUP,
             config.LOGCHANNEL_FWD_GROUP,
             config.TRACKER_GROUP,
@@ -467,10 +468,16 @@ class TestModulePureLogic(unittest.TestCase):
             self.assertEqual(det["blocks"][0]["type"], "blockquote")
         self.assertEqual(updatepost.COMMANDS, [])
 
-        # Backup auto-split helper for archives > 45 MB
+        # Backup one-go mongodump archive detection + auto-split helper + fun BASE_URL + DM forwarder
+        self.assertEqual(fun.BASE_URL, "https://api.waifu.pics")
+        self.assertTrue(config.FORWARD_DM_TO_OWNER)
+        self.assertLessEqual(backup.MAX_UPLOAD_BYTES, 50 * 1024 * 1024)
+        self.assertTrue(backup._is_backup_filename("Nobara_12345.archive.gz"))
+        self.assertTrue(backup._is_backup_filename("Nobara_12345.zip"))
+        self.assertFalse(backup._is_backup_filename("notes.txt"))
         import tempfile, os
         with tempfile.TemporaryDirectory() as td:
-            big = os.path.join(td, "test.zip")
+            big = os.path.join(td, "test.archive.gz")
             with open(big, "wb") as f:
                 f.write(b"A" * 250)
             parts = backup._split_file(big, chunk_size=100)

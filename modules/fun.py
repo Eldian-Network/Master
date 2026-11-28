@@ -18,7 +18,7 @@ from common import T, dual_command, esc, mention, resolve_target, say
 
 log = logging.getLogger("fun")
 
-BASE_URL = config.WAIFU_API_BASE_URL.rstrip("/")
+BASE_URL = "https://api.waifu.pics"
 
 COMMAND_TO_CATEGORY: dict[str, str] = {
     "waifus": "waifu",
@@ -78,7 +78,11 @@ _http_client: httpx.AsyncClient | None = None
 def _client() -> httpx.AsyncClient:
     global _http_client
     if _http_client is None or _http_client.is_closed:
-        _http_client = httpx.AsyncClient(timeout=12.0, follow_redirects=True)
+        _http_client = httpx.AsyncClient(
+            timeout=12.0,
+            follow_redirects=True,
+            headers={"User-Agent": config.GLOBAL_USER_AGENT},
+        )
     return _http_client
 
 

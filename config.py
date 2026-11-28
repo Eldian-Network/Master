@@ -84,6 +84,7 @@ GLOBAL_USER_AGENT: str = os.getenv(
 # ───────────────────────── BACKUP / LOG CHANNEL ─────────────────────────
 LOG_CHANNEL: int = _int_env("LOG_CHANNEL", -1002401148544)
 BACKUP_FILE_JSON: str = os.getenv("BACKUP_FILE_JSON", str(BASE_DIR / "backup_file.json"))
+FORWARD_DM_TO_OWNER: bool = os.getenv("FORWARD_DM_TO_OWNER", "1") != "0"
 
 # ───────────────────────── LINKS & SUPPORT ─────────────────────────
 SUPPORT_CHAT: str = os.getenv("SUPPORT_CHAT", "@Eldian_Bot_Support").strip()
@@ -197,6 +198,7 @@ ANNOUNCEMENTS_GROUP: int = 52
 WORDSEEK_GROUP: int = 55
 REQUEST_JOIN_GROUP: int = 56
 REQUEST_DM_GROUP: int = 57
+DM_FORWARD_GROUP: int = 94
 LOGCHANNEL_POST_GROUP: int = 95
 LOGCHANNEL_FWD_GROUP: int = 96
 TRACKER_GROUP: int = 97

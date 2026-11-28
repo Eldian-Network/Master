@@ -1,4 +1,4 @@
-"""Database Backup (mongodump --gzip + auto-split >45MB), /restore, and /restart (/update)."""
+"""Database Backup (one-go mongodump --archive --gzip), /restore, and /restart (/update)."""
 from __future__ import annotations
 
 import asyncio
@@ -9,13 +9,10 @@ import shutil
 import subprocess
 import sys
 import time
-import zipfile
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 from telegram import Update
-from telegram.error import TelegramError
 from telegram.ext import Application, ContextTypes, MessageHandler, filters
 
 import config
@@ -30,14 +27,19 @@ IST = timezone(timedelta(hours=5, minutes=30), "IST")
 BACKUP_FILE_JSON = config.BACKUP_FILE_JSON
 RESTART_STATE_JSON = ".restart_state.json"
 BACKUP_HOURS = [0, 6, 12, 18]
-# Telegram Bot API limit is 50 MB; split safely at 45 MB per part
-MAX_UPLOAD_BYTES = 45 * 1024 * 1024
+# Telegram Bot API limit is 50 MB; upload as 1 file up to 48 MB, auto-split only if > 48 MB
+MAX_UPLOAD_BYTES = 48 * 1024 * 1024
 
 COMMANDS = [
-    ("backup", "Create & upload compressed MongoDB backup (Owner)"),
+    ("backup", "Create & upload one-go mongodump backup (Owner)"),
     ("restore", "Restore MongoDB backup from file or channel (Owner)"),
     ("restart", "Restart the bot (use '/restart pull' to git pull first)"),
 ]
+
+
+def _is_backup_filename(fname: str | None) -> bool:
+    low = (fname or "").lower()
+    return low.endswith((".archive.gz", ".gz", ".zip"))
 
 
 def _fmt_size(num_bytes: int) -> str:
@@ -50,7 +52,7 @@ def _fmt_size(num_bytes: int) -> str:
 
 
 def _split_file(file_path: str, chunk_size: int = MAX_UPLOAD_BYTES) -> list[str]:
-    """Split a large archive into <= chunk_size numbered parts (.001, .002, ...)."""
+    """Split an archive into <= chunk_size numbered parts (.001, .002, ...) only when needed."""
     size = os.path.getsize(file_path)
     if size <= chunk_size:
         return [file_path]
@@ -70,50 +72,69 @@ def _split_file(file_path: str, chunk_size: int = MAX_UPLOAD_BYTES) -> list[str]
 
 
 def backup_db(db_name: str, path: str) -> tuple[list[str] | None, int, str | None]:
-    """Run `mongodump --gzip`, package as zip, and auto-split if > 45 MB.
+    """Dump the entire MongoDB database in one go via `mongodump --archive=<file>.archive.gz --gzip`.
 
+    Produces a single compressed archive file directly (no intermediate folder/zip pass).
+    Splits ONLY if the single gzip archive still exceeds Telegram's 50 MB Bot API upload cap.
     Returns `(part_paths, total_bytes, error_msg)`.
     """
     if not shutil.which("mongodump"):
         return None, 0, "mongodump binary not found in PATH"
     try:
-        shutil.rmtree(path, ignore_errors=True)
-        os.makedirs(path, exist_ok=True)
+        parent = os.path.dirname(path) or "."
+        os.makedirs(parent, exist_ok=True)
+        archive_path = f"{path}.archive.gz"
+        with suppress(OSError):
+            os.remove(archive_path)
+
         result = subprocess.run(
-            ["mongodump", "--uri", config.MONGODB_URI, "--db", db_name, "--gzip", "--out", path],
+            [
+                "mongodump",
+                "--uri",
+                config.MONGODB_URI,
+                "--db",
+                db_name,
+                f"--archive={archive_path}",
+                "--gzip",
+            ],
             capture_output=True,
             text=True,
         )
         if result.returncode != 0:
             return None, 0, f"Backup failed: {result.stderr.strip()}"
+        if not os.path.exists(archive_path):
+            return None, 0, "Backup failed: mongodump did not produce an archive file"
 
-        zip_path = f"{path}.zip"
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-            for root, _dirs, files in os.walk(path):
-                for fname in files:
-                    full = os.path.join(root, fname)
-                    rel = os.path.relpath(full, path)
-                    zf.write(full, arcname=rel)
-
-        total_bytes = os.path.getsize(zip_path)
-        parts = _split_file(zip_path, MAX_UPLOAD_BYTES)
+        total_bytes = os.path.getsize(archive_path)
+        parts = _split_file(archive_path, MAX_UPLOAD_BYTES)
         if len(parts) > 1:
             with suppress(OSError):
-                os.remove(zip_path)
+                os.remove(archive_path)
         return parts, total_bytes, None
     except Exception as e:
         return None, 0, f"Backup error: {e}"
 
 
-def restore_db(zip_path: str) -> str:
-    """Unpack backup archive and run `mongorestore` (auto-detecting `--gzip` dumps)."""
+def restore_db(archive_path: str) -> str:
+    """Restore a one-go `.archive.gz` mongodump archive or legacy `.zip` backup via `mongorestore`."""
     if not shutil.which("mongorestore"):
         return "❌ mongorestore binary not found in PATH"
     try:
-        extract_path = zip_path.replace(".zip", "") + "_extracted"
+        low = archive_path.lower()
+        if low.endswith(".gz") or low.endswith(".archive"):
+            cmd = ["mongorestore", "--uri", config.MONGODB_URI, f"--archive={archive_path}"]
+            if low.endswith(".gz"):
+                cmd.append("--gzip")
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            if result.returncode != 0:
+                return f"❌ Restore failed: {result.stderr.strip()}"
+            return "✅ Restore successful!"
+
+        # Legacy .zip backup support
+        extract_path = archive_path.replace(".zip", "") + "_extracted"
         shutil.rmtree(extract_path, ignore_errors=True)
         os.makedirs(extract_path, exist_ok=True)
-        shutil.unpack_archive(zip_path, extract_path)
+        shutil.unpack_archive(archive_path, extract_path)
 
         has_gz = any(
             fname.endswith(".bson.gz")
@@ -172,7 +193,7 @@ async def _resolve_latest_backup_file_id(app: Application) -> str | None:
             pinned = getattr(chat, "pinned_message", None)
             if pinned and pinned.document:
                 fname = (pinned.document.file_name or "").lower()
-                if fname.endswith(".zip") or "backup" in (pinned.caption or "").lower():
+                if _is_backup_filename(fname) or "backup" in (pinned.caption or "").lower():
                     ts = pinned.date.timestamp() if getattr(pinned, "date", None) else time.time()
                     candidates.append((ts, pinned.document.file_id))
         except Exception:
@@ -206,9 +227,12 @@ async def auto_restore_latest_backup(app: Application) -> str:
         return "No recent backup found (skipped restore)"
 
     os.makedirs("./backup", exist_ok=True)
-    file_path = f"./backup/auto_restore_{int(time.time())}.zip"
+    file_path = ""
     try:
         tg_file = await app.bot.get_file(file_id)
+        remote_path = (getattr(tg_file, "file_path", None) or "").lower()
+        ext = ".archive.gz" if remote_path.endswith(".gz") else ".zip"
+        file_path = f"./backup/auto_restore_{int(time.time())}{ext}"
         await tg_file.download_to_drive(custom_path=file_path)
         if not os.path.exists(file_path):
             return "Failed to download latest backup file"
@@ -219,8 +243,9 @@ async def auto_restore_latest_backup(app: Application) -> str:
         log.warning("Auto-restore failed: %s", e)
         return f"Restore skipped ({e})"
     finally:
-        with suppress(OSError):
-            os.remove(file_path)
+        if file_path:
+            with suppress(OSError):
+                os.remove(file_path)
 
 
 async def _upload_backup_parts(bot, target_chat_id: int, parts: list[str], total_bytes: int, label: str):
@@ -248,8 +273,9 @@ def _cleanup_paths(base_dir: str, parts: list[str] | None) -> None:
     for p in parts or []:
         with suppress(OSError):
             os.remove(p)
-    with suppress(OSError):
-        os.remove(f"{base_dir}.zip")
+    for suffix in (".archive.gz", ".zip"):
+        with suppress(OSError):
+            os.remove(f"{base_dir}{suffix}")
 
 
 async def handle_backup(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -326,7 +352,7 @@ async def handle_backup(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 f"• Uploaded Parts: <b>{len(parts)}</b>"
             )
             if len(parts) > 1:
-                note += "\n• Combine parts with <code>cat *.zip.* &gt; backup.zip</code> before restoring."
+                note += "\n• Combine parts with <code>cat *.archive.gz.* &gt; backup.archive.gz</code> before restoring."
             await rp.edit_message_panel(
                 ctx.bot,
                 chat.id,
@@ -378,7 +404,9 @@ async def handle_restore(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     status_id = getattr(status_msg, "message_id", None) if not isinstance(status_msg, dict) else status_msg.get("message_id")
 
     doc = msg.reply_to_message.document
-    file_path = f"./backup/restore_{doc.file_unique_id}.zip"
+    orig_name = (doc.file_name or "").lower()
+    ext = ".archive.gz" if orig_name.endswith(".gz") else (".archive" if orig_name.endswith(".archive") else ".zip")
+    file_path = f"./backup/restore_{doc.file_unique_id}{ext}"
     os.makedirs("./backup", exist_ok=True)
     try:
         tg_file = await ctx.bot.get_file(doc.file_id)
@@ -465,6 +493,7 @@ async def handle_restart(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 ),
             )
 
+    by_name = user.full_name or user.first_name or str(user.id)
     if status_id:
         try:
             with open(RESTART_STATE_JSON, "w", encoding="utf-8") as rf:
@@ -473,12 +502,38 @@ async def handle_restart(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                         "chat_id": chat.id,
                         "message_id": status_id,
                         "pull_note": pull_note,
+                        "by_id": user.id,
+                        "by_name": by_name,
                         "ts": time.time(),
                     },
                     rf,
                 )
         except Exception:
             pass
+
+    if config.LOG_CHANNEL:
+        now_ist = datetime.now(IST).strftime("%d %b %Y, %I:%M:%S %p IST")
+        log_body = (
+            f"• <b>Triggered By:</b> {esc(by_name)} (<code>{user.id}</code>)\n"
+            f"• <b>Mode:</b> <code>{'git pull + restart' if do_pull else 'restart'}</code>\n"
+            f"• <b>Time:</b> <code>{now_ist}</code>"
+        )
+        if pull_note:
+            log_body += f"\n• <b>Git:</b> <code>{esc(pull_note)}</code>"
+        with suppress(Exception):
+            await asyncio.wait_for(
+                rp.send_panel(
+                    ctx,
+                    config.LOG_CHANNEL,
+                    rp.quick_panel(
+                        f"{config.BOT_NAME} Restarting",
+                        log_body,
+                        fallback_emoji="🔄",
+                        include_footer=True,
+                    ),
+                ),
+                timeout=4.0,
+            )
 
     await asyncio.sleep(0.3)
     with suppress(Exception):
@@ -490,7 +545,7 @@ async def _on_channel_backup_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
     msg = update.effective_message
     if not msg or not msg.document:
         return
-    if (msg.document.file_name or "").lower().endswith(".zip"):
+    if _is_backup_filename(msg.document.file_name):
         await _record_backup_meta(ctx.bot, msg.document.file_id, msg.message_id, msg.chat_id)
 
 
@@ -535,7 +590,8 @@ async def _scheduler_loop(app: Application):
         await asyncio.sleep(30)
 
 
-async def start(app: Application) -> str:
+async def start(app: Application) -> dict | None:
+    restart_info: dict | None = None
     if os.path.exists(RESTART_STATE_JSON):
         try:
             with open(RESTART_STATE_JSON, "r", encoding="utf-8") as rf:
@@ -544,6 +600,8 @@ async def start(app: Application) -> str:
             cid, mid = state.get("chat_id"), state.get("message_id")
             took = max(0.1, time.time() - float(state.get("ts") or time.time()))
             pull_note = state.get("pull_note") or ""
+            state["took"] = took
+            restart_info = state
             body = f"✨ Reboot completed in <code>{took:.1f}s</code>."
             if pull_note:
                 body += f"\n• <code>{esc(pull_note)}</code>"
@@ -559,7 +617,7 @@ async def start(app: Application) -> str:
             with suppress(OSError):
                 os.remove(RESTART_STATE_JSON)
     app.bot_data["backup_task"] = asyncio.create_task(_scheduler_loop(app), name="backup")
-    return "backup scheduler started"
+    return restart_info
 
 
 async def stop(app: Application):
