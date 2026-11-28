@@ -12,6 +12,7 @@ icons, footer, bold-italic font schema):
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -31,7 +32,9 @@ _DIVIDER_LINE: str = "━━━━━━━━━━━━━━━━━━━�
 
 
 def rich_api_enabled() -> bool:
-    return config.RICH_PANELS and _fails < _MAX_FAILS
+    # Styled HTML + coloured InlineKeyboardButton (style + icon_custom_emoji_id) renders natively
+    # across all Telegram clients; only send raw sendRichMessage blocks if explicitly opted in.
+    return bool(config.RICH_PANELS and os.getenv("RICH_API_BLOCKS", "0") == "1" and _fails < _MAX_FAILS)
 
 
 def reset_rich_failures() -> None:
@@ -117,15 +120,15 @@ class RichPanel:
                 prefix = f"{blk.fallback_emoji} " if blk.fallback_emoji else ""
                 rich_blocks.append(
                     {
-                        "type": "block_quotation",
+                        "type": "blockquote",
                         "blocks": [{"type": "paragraph", "text": strip_custom_emojis(prefix + blk.text)}],
                     }
                 )
             elif isinstance(blk, ExpandableQuoteBlock):
                 rich_blocks.append(
                     {
-                        "type": "expandable_block_quotation",
-                        "text": strip_custom_emojis(blk.text),
+                        "type": "blockquote",
+                        "blocks": [{"type": "paragraph", "text": strip_custom_emojis(blk.text)}],
                     }
                 )
             elif isinstance(blk, ParagraphBlock):

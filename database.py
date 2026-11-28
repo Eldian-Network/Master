@@ -112,8 +112,11 @@ async def init_db(uri: str | None = None, db_name: str | None = None) -> None:
         try:
             await col.create_index(keys, **kwargs)
         except OperationFailure as e:
-            # Existing legacy DB may already have an index with different options or null fields
-            log.warning("Index notice on %s (%s): %s", col.name, keys, e)
+            if e.code in (85, 86):
+                # Index already exists on the same key with slightly different legacy options (e.g., non-sparse)
+                log.debug("Index already exists on %s (%s)", col.name, keys)
+            else:
+                log.warning("Index notice on %s (%s): %s", col.name, keys, e)
 
     # Indexes (sparse=True on unique ID fields keeps existing legacy collections safe)
     await _ensure_index(users, "user_id", unique=True, sparse=True)
@@ -1083,8 +1086,28 @@ async def wordseek_get_groups_count() -> int:
 
 
 # ───────────────────────── LEGACY NOBARA DB MIGRATION & STARTUP RESTORE ─────────────────────────
-_LEGACY_USER_COLS = ("total_users", "user_collection", "served_users", "all_users", "bot_users", "users")
-_LEGACY_CHAT_COLS = ("total_chats", "chats", "served_chats", "all_chats", "chat_list", "group_collection", "groups", "chat_settings")
+_LEGACY_USER_COLS = (
+    "total_users",
+    "user_collection",
+    "users_collection",
+    "served_users",
+    "all_users",
+    "bot_users",
+    "users",
+)
+_LEGACY_CHAT_COLS = (
+    "total_chats",
+    "chat_collection",
+    "chats_collection",
+    "chats",
+    "served_chats",
+    "all_chats",
+    "chat_list",
+    "group_collection",
+    "groups_collection",
+    "groups",
+    "chat_settings",
+)
 
 
 def _extract_int_id(doc: dict[str, Any], keys: tuple[str, ...]) -> int | None:
@@ -1172,6 +1195,7 @@ async def migrate_from_nobara(
     for db_name in candidate_names:
         src = _client[db_name]
         src_cols = set(await src.list_collection_names())
+        log.info("[restore] scanning DB '%s' collections=%s", db_name, sorted(src_cols))
 
         # 1. Collect legacy users
         for col_name in _LEGACY_USER_COLS:
@@ -1346,9 +1370,11 @@ async def migrate_from_nobara(
     counts["total_users"] = int(await users.count_documents({}))
     counts["total_groups"] = int(await groups.count_documents({}))
     elapsed = time.perf_counter() - t0
+    non_sys_dbs = sorted(d for d in existing_dbs if d not in ("admin", "local", "config"))
     log.info(
-        "[restore] DBs=%s -> restored +%d users (total %d), +%d groups (total %d) in %.2fs",
+        "[restore] DBs=%s (server_dbs=%s) -> restored +%d users (total %d), +%d groups (total %d) in %.2fs",
         candidate_names,
+        non_sys_dbs,
         counts["users"],
         counts["total_users"],
         counts["groups"],
