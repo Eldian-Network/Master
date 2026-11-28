@@ -550,12 +550,14 @@ class TestResilienceAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bad_calls, 1)
 
     def test_broadcast_and_stats_modules(self):
-        # Broadcast must stay hidden from help/menu, default to forward (with tag), have Rich Panel scope selector & pacer
+        # Broadcast must stay hidden from help/menu, default to forward (with tag), have Rich Panel scope selector & adaptive pacer
         self.assertEqual(broadcast.COMMANDS, [])
         self.assertIn(config.BOT_OWNER_ID, broadcast.BROADCAST_OWNER_IDS)
         self.assertFalse(broadcast.USE_COPY)
-        self.assertGreaterEqual(broadcast.CONCURRENCY, 12)
-        self.assertLessEqual(broadcast.BROADCAST_RATE, 22.0)
+        self.assertGreaterEqual(broadcast.CONCURRENCY, 8)
+        self.assertLessEqual(broadcast.BROADCAST_RATE, 15.0)
+        self.assertGreaterEqual(broadcast.PROGRESS_INTERVAL, 15.0)
+        self.assertIsInstance(rp._EDIT_COOLDOWN, dict)
 
         sel_html, sel_kb = broadcast._select_scope_panel("tok1", 120, 5000).to_html_and_markup()
         self.assertIn("120", sel_html)

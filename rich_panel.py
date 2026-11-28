@@ -18,13 +18,14 @@ from __future__ import annotations
 import html as _html
 import logging
 import re
+import time
 import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import ContextTypes
 from telegram.warnings import PTBUserWarning
 
@@ -551,11 +552,43 @@ async def _try_send_rich_api(
             _fails += 1
             log.warning("send_rich_message failed (%s) [%d/%d] — falling back to HTML panel", e, _fails, _MAX_FAILS)
             return None
+        except RetryAfter:
+            # Never fall back to a second send_message call when Telegram says RetryAfter
+            raise
         except Exception as e:
             _fails += 1
             log.debug("send_rich_message error (%s: %s) [%d/%d]", type(e).__name__, e, _fails, _MAX_FAILS)
             return None
     return None
+
+
+# Per-chat editMessageText flood-wait circuit breaker (chat_id -> monotonic resume timestamp)
+_EDIT_COOLDOWN: dict[int, float] = {}
+
+
+def _retry_secs(err: RetryAfter) -> float:
+    ra = err.retry_after
+    return float(ra.total_seconds()) if hasattr(ra, "total_seconds") else float(ra)
+
+
+def _mark_edit_cooldown(chat_id: int, err: RetryAfter, source: str) -> None:
+    secs = _retry_secs(err)
+    _EDIT_COOLDOWN[chat_id] = max(_EDIT_COOLDOWN.get(chat_id, 0.0), time.monotonic() + secs + 2.0)
+    if len(_EDIT_COOLDOWN) > 5000:
+        now = time.monotonic()
+        for k in [cid for cid, until in _EDIT_COOLDOWN.items() if until <= now]:
+            _EDIT_COOLDOWN.pop(k, None)
+    log.warning("%s flood-wait on chat %s: pausing edits for %.0fs", source, chat_id, secs)
+
+
+def _in_edit_cooldown(chat_id: int) -> bool:
+    until = _EDIT_COOLDOWN.get(chat_id)
+    if not until:
+        return False
+    if time.monotonic() < until:
+        return True
+    _EDIT_COOLDOWN.pop(chat_id, None)
+    return False
 
 
 async def _try_edit_rich_api(
@@ -568,6 +601,8 @@ async def _try_edit_rich_api(
     global _rich_icons_ok, _rich_footer_ok, _rich_custom_emoji_ok
     if not rich_api_enabled():
         return False
+    if _in_edit_cooldown(chat_id):
+        raise RetryAfter(max(1, int(_EDIT_COOLDOWN.get(chat_id, 0.0) - time.monotonic())))
 
     use_icons = _rich_icons_ok
     use_footer = _rich_footer_ok
@@ -586,6 +621,9 @@ async def _try_edit_rich_api(
         try:
             await bot.do_api_request("edit_message_text", api_kwargs=kw)
             return True
+        except RetryAfter as e:
+            _mark_edit_cooldown(chat_id, e, "edit_rich_api")
+            raise
         except BadRequest as e:
             err = str(e).lower()
             if "message is not modified" in err or "not modified" in err:
@@ -697,8 +735,13 @@ async def edit_message_panel(
     disable_web_page_preview: bool = True,
 ) -> bool:
     """Edit any message by (chat_id, message_id) into a RichPanel (native Rich API first)."""
-    if await _try_edit_rich_api(bot, chat_id, message_id, panel):
-        return True
+    if _in_edit_cooldown(chat_id):
+        return False
+    try:
+        if await _try_edit_rich_api(bot, chat_id, message_id, panel):
+            return True
+    except RetryAfter:
+        return False
 
     html_text, markup = panel.to_html_and_markup()
     try:
@@ -711,6 +754,9 @@ async def edit_message_panel(
             disable_web_page_preview=disable_web_page_preview,
         )
         return True
+    except RetryAfter as e:
+        _mark_edit_cooldown(chat_id, e, "edit_message_panel")
+        return False
     except BadRequest as e:
         err = str(e).lower()
         if "message is not modified" in err or "not modified" in err:
@@ -753,10 +799,17 @@ async def edit_panel(
 ) -> bool:
     """Edit an existing callback query message into a new RichPanel (native Rich API first)."""
     msg = getattr(query, "message", None)
+    chat_id = getattr(msg, "chat_id", None) if msg is not None else None
+    if chat_id is not None and _in_edit_cooldown(chat_id):
+        return False
+
     bot = getattr(query, "get_bot", lambda: None)() if hasattr(query, "get_bot") else None
     if msg is not None and bot is not None:
-        if await _try_edit_rich_api(bot, msg.chat_id, msg.message_id, panel):
-            return True
+        try:
+            if await _try_edit_rich_api(bot, msg.chat_id, msg.message_id, panel):
+                return True
+        except RetryAfter:
+            return False
 
     html_text, markup = panel.to_html_and_markup()
     try:
@@ -767,6 +820,10 @@ async def edit_panel(
             disable_web_page_preview=disable_web_page_preview,
         )
         return True
+    except RetryAfter as e:
+        if chat_id is not None:
+            _mark_edit_cooldown(chat_id, e, "edit_panel")
+        return False
     except BadRequest as e:
         err = str(e).lower()
         if "message is not modified" in err:

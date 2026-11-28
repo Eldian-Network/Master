@@ -30,12 +30,14 @@ from common import T, dual_command, esc, mention, say
 log = logging.getLogger("broadcast")
 
 BROADCAST_OWNER_IDS: set[int] = set(config.OWNERS) | set(config.DEVS) | {config.BOT_OWNER_ID}
-CONCURRENCY = 16             # parallel workers (high speed without starving interactive traffic)
-BROADCAST_RATE = 18.0        # dedicated token bucket (leaves ~10 req/s headroom for normal commands)
-BROADCAST_BURST = 20.0
-PROGRESS_INTERVAL = 5.0      # refresh progress panel every N seconds (non-blocking)
+CONCURRENCY = 10             # parallel workers (fast without triggering Telegram 429 flood bans)
+BROADCAST_RATE = 12.0        # adaptive starting rate for groups/all (users-only uses 15.0/s)
+BROADCAST_USER_RATE = 15.0
+BROADCAST_MIN_RATE = 3.0     # adaptive floor when Telegram issues RetryAfter
+BROADCAST_BURST = 12.0
+PROGRESS_INTERVAL = 20.0     # refresh status panel every 20s (max 3 edits/min -> zero edit flood bans)
 DEAD_BATCH_SIZE = 100        # bulk-delete dead targets from DB every N dead hits
-NOFWD_ABORT_STREAK = 8       # abort if this many targets IN A ROW say "can't be forwarded/copied"
+NOFWD_ABORT_STREAK = 8       # abort ONLY if sent == 0 and this many targets IN A ROW say can't be forwarded
 USE_COPY = False             # False = forward_message (keeps original "Forwarded from" tag)
 COMMANDS: list[tuple[str, str]] = []  # hidden -> not in "/" menu, not in help pages
 
@@ -66,27 +68,56 @@ class _Abort(Exception):
 
 
 class _BroadcastPacer:
-    """Dedicated token bucket so broadcast stays fast (~18 msg/s) without slowing normal bot commands."""
+    """Adaptive token bucket: slows down automatically on RetryAfter so flood waits never snowball."""
 
     def __init__(self, rate: float = BROADCAST_RATE, burst: float = BROADCAST_BURST):
-        self.rate = rate
-        self.capacity = burst
-        self.tokens = burst
+        self.max_rate = float(rate)
+        self.rate = float(rate)
+        self.capacity = float(burst)
+        self.tokens = float(burst)
         self.updated = time.monotonic()
+        self.pause_until = 0.0
+        self._clean_streak = 0
         self._lock = asyncio.Lock()
 
-    async def acquire(self) -> None:
+    async def on_flood(self, wait_secs: float) -> None:
+        """Cut sending rate in half and pause ALL workers together when Telegram says RetryAfter."""
         async with self._lock:
             now = time.monotonic()
-            self.tokens = min(self.capacity, self.tokens + (now - self.updated) * self.rate)
-            self.updated = now
-            if self.tokens >= 1.0:
-                self.tokens -= 1.0
-                return
-            wait = (1.0 - self.tokens) / self.rate
+            self.rate = max(BROADCAST_MIN_RATE, round(self.rate * 0.5, 2))
             self.tokens = 0.0
-        if wait > 0:
-            await asyncio.sleep(wait)
+            self.updated = now
+            self._clean_streak = 0
+            self.pause_until = max(self.pause_until, now + min(wait_secs + 2.0, 120.0))
+
+    async def on_success(self) -> None:
+        self._clean_streak += 1
+        if self._clean_streak >= 100 and self.rate < self.max_rate:
+            async with self._lock:
+                self._clean_streak = 0
+                self.rate = min(self.max_rate, round(self.rate + 0.5, 2))
+
+    async def acquire(self, stop_event: asyncio.Event | None = None) -> bool:
+        """Wait for the next token; returns False if cancelled while waiting."""
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return False
+            async with self._lock:
+                now = time.monotonic()
+                if self.pause_until > now:
+                    wait = self.pause_until - now
+                else:
+                    self.tokens = min(self.capacity, self.tokens + (now - self.updated) * self.rate)
+                    self.updated = now
+                    if self.tokens >= 1.0:
+                        self.tokens -= 1.0
+                        return True
+                    wait = (1.0 - self.tokens) / max(self.rate, 0.5)
+                    self.tokens = 0.0
+                    if wait <= 0:
+                        return True
+            if await _sleep_or_stop(stop_event, min(wait, 30.0)):
+                return False
 
 
 def _secs(v) -> float:
@@ -208,22 +239,25 @@ async def _forward(
         if flood_state is not None:
             wait_for = flood_state["until"] - time.monotonic()
             if wait_for > 0:
-                if await _sleep_or_stop(stop_event, min(wait_for, 30.0)):
+                if await _sleep_or_stop(stop_event, min(wait_for, 60.0)):
                     return "cancelled"
         if pacer is not None:
-            await pacer.acquire()
-            if stop_event is not None and stop_event.is_set():
+            if not await pacer.acquire(stop_event):
                 return "cancelled"
         try:
             await _send(ctx, target, from_chat, msg_id, markup, use_copy=use_copy)
+            if pacer is not None:
+                await pacer.on_success()
             return "ok"
         except RetryAfter as e:
-            wait_s = _secs(e.retry_after) + 1.0
+            wait_s = _secs(e.retry_after) + 2.0
+            if pacer is not None:
+                await pacer.on_flood(wait_s)
             if flood_state is not None:
-                flood_state["until"] = max(flood_state["until"], time.monotonic() + min(wait_s, 30.0))
-            if attempt == 2:
+                flood_state["until"] = max(flood_state["until"], time.monotonic() + min(wait_s, 120.0))
+            if attempt == 2 or wait_s > 90.0:
                 return "fail"
-            if await _sleep_or_stop(stop_event, min(wait_s, 30.0)):
+            if await _sleep_or_stop(stop_event, min(wait_s, 60.0)):
                 return "cancelled"
         except BadRequest as e:
             s = str(e).lower()
@@ -231,7 +265,7 @@ async def _forward(
                 log.warning("[broadcast] ABORT target=%s col=%s err=%s", target, col, e)
                 raise _Abort(str(e))
             if any(h in s for h in _NOFWD_HINTS):
-                log.warning("[broadcast] target=%s col=%s nofwd: %s", target, col, e)
+                log.debug("[broadcast] target=%s col=%s nofwd: %s", target, col, e)
                 return "nofwd"
             if any(h in s for h in _DEAD_HINTS):
                 return "dead"
@@ -332,16 +366,12 @@ async def _edit_status(ctx: ContextTypes.DEFAULT_TYPE, status, panel: rp.RichPan
     chat_id = getattr(status, "chat_id", None)
     msg_id = getattr(status, "message_id", None)
     if chat_id and msg_id:
-        try:
+        with suppress(TelegramError):
             await rp.edit_message_panel(ctx.bot, chat_id, msg_id, panel)
-            return
-        except TelegramError:
-            pass
+        return
     html_text, markup = panel.to_html_and_markup()
-    try:
+    with suppress(TelegramError):
         await status.edit_text(html_text, parse_mode=ParseMode.HTML, reply_markup=markup)
-    except TelegramError:
-        pass
 
 
 async def _run(
@@ -363,7 +393,8 @@ async def _run(
     abort_err: str | None = None
     started_at = time.monotonic()
     flood_state = {"until": 0.0}
-    pacer = _BroadcastPacer(BROADCAST_RATE, BROADCAST_BURST)
+    start_rate = BROADCAST_USER_RATE if scope == "users" else BROADCAST_RATE
+    pacer = _BroadcastPacer(start_rate, BROADCAST_BURST)
 
     dead_buf: dict[str, list[int]] = {"chats": [], "users": []}
     idx = 0
@@ -423,7 +454,7 @@ async def _run(
                     if len(dead_buf[col]) >= DEAD_BATCH_SIZE:
                         await flush_dead(force=False)
                 streak = streak + 1 if res == "nofwd" else 0
-                if streak >= NOFWD_ABORT_STREAK:
+                if sent == 0 and streak >= NOFWD_ABORT_STREAK:
                     abort_err = f"message can't be forwarded/copied ({NOFWD_ABORT_STREAK} targets in a row)"
                     stop_event.set()
                     return

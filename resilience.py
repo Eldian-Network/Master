@@ -166,7 +166,7 @@ class MaxTierRateLimiter(BaseRateLimiter):
         async with self._lock:
             wait_global = self._global_bucket.consume_wait()
             wait_chat = 0.0
-            if chat_id is not None and not is_high and endpoint.startswith(("send", "copy", "forward")):
+            if chat_id is not None and not is_high and endpoint.startswith(("send", "copy", "forward", "edit")):
                 wait_chat = self._chat_bucket_for(chat_id).consume_wait()
             wait = max(wait_global, wait_chat)
 
@@ -217,8 +217,11 @@ class MaxTierRateLimiter(BaseRateLimiter):
                     now = time.monotonic()
                     if chat_id is not None:
                         self._chat_cooldowns.set(chat_id, now + secs + 0.5, ttl=max(60.0, secs + 30.0))
-                    # Avoid pausing interactive commands when a low-priority broadcast hits a short 429
-                    if (not is_low and secs >= 15.0) or (is_low and secs >= 30.0):
+                    # Let low-priority broadcast manage its own shared adaptive cooldown without 4x retry storms
+                    if is_low:
+                        log.warning("[floodwait] %s chat=%s wait=%.1fs (broadcast backoff)", endpoint, chat_id, secs)
+                        raise
+                    if secs >= 15.0:
                         self._global_cooldown_until = max(self._global_cooldown_until, now + min(secs, 20.0))
                     if attempt >= self._max_retries or secs > 45.0:
                         raise
