@@ -14,8 +14,10 @@ import json
 import logging
 import os
 import re
+import secrets
 import tempfile
 import threading
+from collections import OrderedDict
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,13 +26,12 @@ import httpx
 from telegram import ReplyParameters, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
-from telegram.ext import ContextTypes
+from telegram.ext import CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
 import config
 import rich_panel as rp
 from cache import TTLCache
 from common import T, dual_command, esc, is_bot_owner, strip_custom_emojis
-from telegram.ext import MessageHandler, filters
 
 log = logging.getLogger("instagram")
 
@@ -51,12 +52,13 @@ IG_MEDIA_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _RECENT_REGEX_DL = TTLCache(maxsize=2000, ttl=15.0)
+_PENDING_IG: OrderedDict[str, dict] = OrderedDict()
 
 HELP_TXT = (
     "<b>📥 Instagram Downloader</b>\n\n"
-    "• <b>Auto-Download:</b> Simply paste any Instagram Reel, Post, TV, or Story link in chat or DM!\n"
+    "• <b>Auto-Detect:</b> Paste any Instagram Reel, Post, TV, or Story link — a Rich Panel with a <b>Click to Download</b> button appears automatically!\n"
     "• <code>/ig &lt;link&gt;</code> (or <code>/insta</code>, <code>/reel</code>, <code>/dl</code>) — "
-    "download Instagram media manually or by replying to a link"
+    "download Instagram media directly or by replying to a link"
 )
 
 COMMANDS = [
@@ -340,39 +342,64 @@ def _extract_ig_link(msg, args: list[str] | None) -> str | None:
     return None
 
 
-async def _process_ig_download(
-    update: Update,
-    ctx: ContextTypes.DEFAULT_TYPE,
-    ig_url: str,
-    *,
-    silent_errors: bool = False,
-) -> None:
-    msg, chat = update.effective_message, update.effective_chat
-    if not msg or not chat:
-        return
+def _detect_ig_kind(url: str) -> str:
+    low = (url or "").lower()
+    if "/reel/" in low or "/reels/" in low:
+        return "Instagram Reel"
+    if "/stories/" in low:
+        return "Instagram Story"
+    if "/tv/" in low:
+        return "Instagram Video"
+    if "/p/" in low:
+        return "Instagram Post"
+    return "Instagram Reel"
 
-    status = await rp.send_panel(
-        ctx,
-        chat.id,
-        rp.quick_panel("Instagram Downloader", "🔄 Fetching media from Instagram...", fallback_emoji="🔄"),
-        reply_to=msg.message_id,
+
+def _new_pending_ig(chat_id: int, reply_to_id: int, url: str) -> str:
+    tok = secrets.token_hex(4)
+    _PENDING_IG[tok] = {"chat_id": chat_id, "reply_to_id": reply_to_id, "url": url}
+    while len(_PENDING_IG) > 2000:
+        _PENDING_IG.popitem(last=False)
+    return tok
+
+
+def build_ig_detect_panel(tok: str, ig_url: str) -> rp.RichPanel:
+    """Rich Panel prompt shown when an Instagram link is detected in chat."""
+    kind = _detect_ig_kind(ig_url)
+    return rp.RichPanel(
+        blocks=[
+            rp.quote(f"{kind} Detected", emoji_id=IG_CAPTION_EMOJI_ID, fallback="📥"),
+            rp.para(
+                f"• <b>Type:</b> {kind} (<i>Downloadable</i>)\n"
+                f"• Tap the button below to download."
+            ),
+            rp.divider(),
+            rp.row(
+                rp.btn("Click to Download", f"igdl:go:{tok}", style="success", icon=IG_CAPTION_EMOJI_ID),
+                rp.btn("Close", f"igdl:close:{tok}", style="danger", icon=config.NAV_CLOSE_EMOJI_ID),
+            ),
+            rp.footer(),
+        ]
     )
-    sid = _status_id(status)
 
+
+async def _deliver_ig_download(
+    ctx: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    reply_to_id: int,
+    status_id: int | None,
+    ig_url: str,
+) -> None:
     media_urls, err = await fetch_instagram_media(ig_url)
     if not media_urls:
-        if sid:
-            if silent_errors:
-                with suppress(TelegramError):
-                    await ctx.bot.delete_message(chat.id, sid)
-            else:
-                with suppress(Exception):
-                    await rp.edit_message_panel(
-                        ctx.bot,
-                        chat.id,
-                        sid,
-                        rp.quick_panel("Download Failed", f"❌ {esc(err or 'Could not fetch media.')}", fallback_emoji="🔥"),
-                    )
+        if status_id:
+            with suppress(Exception):
+                await rp.edit_message_panel(
+                    ctx.bot,
+                    chat_id,
+                    status_id,
+                    rp.quick_panel("Download Failed", f"❌ {esc(err or 'Could not fetch media.')}", fallback_emoji="🔥"),
+                )
         return
 
     me = ctx.application.bot_data.get("me")
@@ -381,30 +408,26 @@ async def _process_ig_download(
 
     try:
         for idx, m_url in enumerate(media_urls[:5]):
-            await _send_media_with_caption(ctx, chat.id, m_url, caption, msg.message_id)
+            await _send_media_with_caption(ctx, chat_id, m_url, caption, reply_to_id)
             if idx < len(media_urls[:5]) - 1:
                 await asyncio.sleep(0.4)
-        if sid:
+        if status_id:
             with suppress(TelegramError):
-                await ctx.bot.delete_message(chat.id, sid)
+                await ctx.bot.delete_message(chat_id, status_id)
     except Exception as e:
-        if sid:
-            if silent_errors:
-                with suppress(TelegramError):
-                    await ctx.bot.delete_message(chat.id, sid)
-            else:
-                with suppress(Exception):
-                    await rp.edit_message_panel(
-                        ctx.bot,
-                        chat.id,
-                        sid,
-                        rp.quick_panel(
-                            "Upload Failed",
-                            f"❌ <code>{esc(e)}</code>",
-                            buttons=[rp.row(rp.btn("Direct Download", url=media_urls[0], style="primary"))],
-                            fallback_emoji="🔥",
-                        ),
-                    )
+        if status_id:
+            with suppress(Exception):
+                await rp.edit_message_panel(
+                    ctx.bot,
+                    chat_id,
+                    status_id,
+                    rp.quick_panel(
+                        "Upload Failed",
+                        f"❌ <code>{esc(e)}</code>",
+                        buttons=[rp.row(rp.btn("Direct Download", url=media_urls[0], style="primary"))],
+                        fallback_emoji="🔥",
+                    ),
+                )
 
 
 async def ig_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -419,18 +442,24 @@ async def ig_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             chat.id,
             rp.quick_panel(
                 "Instagram Downloader",
-                "Send an Instagram link with <code>/ig &lt;url&gt;</code> (or simply paste any Instagram Reel/Post link!).",
+                "Send an Instagram link with <code>/ig &lt;url&gt;</code> (or paste any Instagram Reel/Post link to get a Download button!).",
                 fallback_emoji="📥",
             ),
             reply_to=msg.message_id,
         )
         return
 
-    await _process_ig_download(update, ctx, ig_url, silent_errors=False)
+    status = await rp.send_panel(
+        ctx,
+        chat.id,
+        rp.quick_panel("Instagram Downloader", "🔄 Fetching media from Instagram...", fallback_emoji="🔄"),
+        reply_to=msg.message_id,
+    )
+    await _deliver_ig_download(ctx, chat.id, msg.message_id, _status_id(status), ig_url)
 
 
 async def ig_regex_watcher(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Automatically download Instagram Reel/Post/TV/Story links matched via regex."""
+    """Detect Instagram Reel/Post/TV/Story links via regex and show a Rich Panel 'Click to Download' prompt."""
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
     if not msg or not chat or (user and user.is_bot):
         return
@@ -445,7 +474,42 @@ async def ig_regex_watcher(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if dedup_key in _RECENT_REGEX_DL:
         return
     _RECENT_REGEX_DL.set(dedup_key, True)
-    await _process_ig_download(update, ctx, ig_url, silent_errors=True)
+    tok = _new_pending_ig(chat.id, msg.message_id, ig_url)
+    await rp.send_panel(ctx, chat.id, build_ig_detect_panel(tok, ig_url), reply_to=msg.message_id)
+
+
+async def ig_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    qy = update.callback_query
+    if not qy or not qy.data:
+        return
+    parts = qy.data.split(":")
+    if len(parts) != 3:
+        await qy.answer()
+        return
+    action, tok = parts[1], parts[2]
+
+    if action == "close":
+        _PENDING_IG.pop(tok, None)
+        await qy.answer("Closed.")
+        with suppress(TelegramError):
+            await qy.message.delete()
+        return
+
+    if action == "go":
+        info = _PENDING_IG.pop(tok, None)
+        if not info:
+            await qy.answer("This download button has expired. Send the link again or use /ig.", show_alert=True)
+            return
+        await qy.answer("Downloading...")
+        await rp.edit_panel(
+            qy,
+            rp.quick_panel("Instagram Downloader", "🔄 Fetching media from Instagram...", fallback_emoji="🔄"),
+        )
+        status_id = getattr(qy.message, "message_id", None) if qy.message else None
+        await _deliver_ig_download(ctx, info["chat_id"], info["reply_to_id"], status_id, info["url"])
+        return
+
+    await qy.answer()
 
 
 async def igquota_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -473,6 +537,7 @@ async def igquota_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 def register(app):
     dual_command(app, ["ig", "insta", "reel", "dl"], ig_cmd, group_only=False)
     dual_command(app, "igquota", igquota_cmd, group_only=False)
+    app.add_handler(CallbackQueryHandler(ig_cb, pattern=r"^igdl:"))
     app.add_handler(
         MessageHandler(
             (filters.TEXT | filters.CAPTION)

@@ -551,6 +551,12 @@ class TestModulePureLogic(unittest.TestCase):
             self.assertIsNotNone(instagram.IG_MEDIA_URL_RE.search("watch https://www.instagram.com/reel/C8abc123/ now"))
             self.assertIsNotNone(instagram.IG_MEDIA_URL_RE.search("https://instagram.com/p/XYZ999/?igsh=1"))
             self.assertIsNone(instagram.IG_MEDIA_URL_RE.search("follow https://instagram.com/username"))
+            ig_html, ig_kb = instagram.build_ig_detect_panel("ab12cd34", "https://www.instagram.com/reel/C8abc123/").to_html_and_markup()
+            self.assertIn(F("Instagram Reel Detected"), ig_html)
+            self.assertIn(F("Downloadable"), ig_html)
+            self.assertEqual(ig_kb.inline_keyboard[0][0].callback_data, "igdl:go:ab12cd34")
+            self.assertEqual(ig_kb.inline_keyboard[0][0].to_dict().get("style"), "success")
+            self.assertEqual(ig_kb.inline_keyboard[0][1].callback_data, "igdl:close:ab12cd34")
             help_keys = {k for k, *_ in panels.HELP_SECTIONS}
             for mod_key in ("stickers", "quotly", "instagram"):
                 self.assertIn(mod_key, help_keys)
