@@ -614,6 +614,13 @@ async def resolve_target(
         u = msg.reply_to_message.from_user
         return TargetUser(id=u.id, first_name=u.first_name or str(u.id), username=u.username), args
 
+    # Support clickable text_mention entities (users without @username)
+    if msg and msg.entities:
+        for ent in msg.entities:
+            if ent.type == "text_mention" and ent.user:
+                u = ent.user
+                return TargetUser(id=u.id, first_name=u.first_name or str(u.id), username=u.username), args[1:]
+
     if not args:
         return None, []
 
@@ -651,6 +658,20 @@ async def resolve_target(
                 first_name=doc.get("first_name") or raw,
                 username=doc.get("username"),
             ), extra
+        # Fallback: scan group administrators if the @username isn't in local MongoDB yet
+        chat = update.effective_chat
+        if chat and chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+            try:
+                admins = await ctx.bot.get_chat_administrators(chat.id)
+                for a in admins:
+                    if a.user.username and a.user.username.lower() == uname.lower():
+                        return TargetUser(
+                            id=a.user.id,
+                            first_name=a.user.first_name or raw,
+                            username=a.user.username,
+                        ), extra
+            except TelegramError:
+                pass
         try:
             c = await ctx.bot.get_chat(raw)
             return TargetUser(
@@ -733,9 +754,12 @@ def rights_of(member) -> dict[str, bool]:
     }
 
 
-def member_has(member, right: str) -> bool:
-    """Return True if member is owner or an admin possessing `right`."""
-    return bool(rights_of(member).get(right, False))
+def member_has(member, *rights: str) -> bool:
+    """Return True if member is owner or an admin possessing ALL specified `rights`."""
+    if not rights:
+        return bool(rights_of(member).get("is_admin", False))
+    r = rights_of(member)
+    return all(bool(r.get(right, False)) for right in rights)
 
 
 async def require_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE, right: str | None = None) -> bool:

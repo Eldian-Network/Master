@@ -19,9 +19,9 @@ from common import (
     F,
     T,
     dual_command,
-    get_real_group_owner_id,
-    is_full_admin,
-    is_group_owner,
+    get_member,
+    is_bot_owner,
+    member_has,
     mention,
     resolve_target,
     say,
@@ -45,10 +45,11 @@ HELP_TXT = (
     "• <code>.mediadelay 30s</code> / <code>.mediadelay 5m</code> — delete <b>only media</b> (edits stay).\n"
     "<i>(range → 1 second to 6 hours, e.g. <code>10s</code>, <code>1m30s</code>, <code>5m</code>, <code>2h</code>; use <code>off</code> to disable)</i>\n\n"
     "<b>Permit &amp; Toggle Commands:</b>\n"
-    "• <code>.permit</code> (reply, ID, or @username) — whitelist a user (owner only).\n"
-    "• <code>.unpermit</code> (reply, ID, or @username) — remove a user (owner only).\n"
-    "• <code>.permitlist</code> — view permitted users (owner only).\n"
-    "• <code>.guard</code> / <code>.guard on</code> / <code>.guard off</code> — control Guardian."
+    "• <code>.permit</code> (reply, ID, or @username) — whitelist a user.\n"
+    "• <code>.unpermit</code> (reply, ID, or @username) — remove a user.\n"
+    "• <code>.permitlist</code> — view permitted users.\n"
+    "• <code>.guard</code> / <code>.guard on</code> / <code>.guard off</code> — control Guardian.\n\n"
+    "<i>🔒 All Guardian commands: bot owner, chat owner, or admins with both Ban Users + Add Admins rights.</i>"
 )
 
 COMMANDS = [
@@ -145,6 +146,20 @@ async def is_user_permitted(chat_id: int, user_id: int, username: str | None = N
     return False
 
 
+_DENY_TXT = (
+    "<blockquote>⚠️ Only the <b>bot owner</b>, the <b>chat owner</b>, or an admin with both "
+    "<b>Ban Users</b> and <b>Add Admins</b> rights can use this.</blockquote>"
+)
+
+
+async def _can_manage_guardian(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int) -> bool:
+    """Bot owner, chat owner, or an admin with BOTH 'Ban Users' AND 'Add Admins' rights."""
+    if is_bot_owner(user_id):
+        return True
+    m = await get_member(ctx, chat_id, user_id)
+    return member_has(m, "restrict_members", "promote_members")
+
+
 async def _bot_can_guard(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int) -> bool:
     me = ctx.application.bot_data.get("me")
     bot_id = me.id if me else ctx.bot.id
@@ -198,8 +213,8 @@ async def _apply_delay(ctx: ContextTypes.DEFAULT_TYPE, update: Update, mode: str
     if not msg or not chat or not user or chat.type == ChatType.PRIVATE:
         return
 
-    if not await is_full_admin(ctx, chat.id, user.id):
-        await say(ctx, chat.id, T("<blockquote>⚠️ Only full-power admins can use this.</blockquote>"), reply_to=msg.message_id)
+    if not await _can_manage_guardian(ctx, chat.id, user.id):
+        await say(ctx, chat.id, T(_DENY_TXT), reply_to=msg.message_id)
         return
     if not await _bot_can_guard(ctx, chat.id):
         await say(ctx, chat.id, T("<blockquote>⚠️ Make me an admin with <b>Delete Messages</b> permission first.</blockquote>"), reply_to=msg.message_id)
@@ -301,8 +316,8 @@ async def guard_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
     if not msg or not chat or not user or chat.type == ChatType.PRIVATE:
         return
-    if not await is_full_admin(ctx, chat.id, user.id):
-        await say(ctx, chat.id, T("<blockquote>⚠️ Only full-power admins can use this.</blockquote>"), reply_to=msg.message_id)
+    if not await _can_manage_guardian(ctx, chat.id, user.id):
+        await say(ctx, chat.id, T(_DENY_TXT), reply_to=msg.message_id)
         return
     arg = (ctx.args[0].lower() if ctx.args else "")
     cfg = await _cached_guardian_get(chat.id, use_cache=False) or {}
@@ -324,8 +339,8 @@ async def guard_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         return
     chat_id = int(parts[2])
-    if not await is_full_admin(ctx, chat_id, query.from_user.id):
-        await query.answer("Only full-power admins can toggle Guardian.", show_alert=True)
+    if not await _can_manage_guardian(ctx, chat_id, query.from_user.id):
+        await query.answer("Only chat owner or admins with Ban Users + Add Admins rights can toggle Guardian.", show_alert=True)
         return
     cfg = await _cached_guardian_get(chat_id, use_cache=False) or {}
     new_enabled = not bool(cfg.get("enabled"))
@@ -342,8 +357,8 @@ async def permit_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not msg or not chat or not user or chat.type == ChatType.PRIVATE:
         return
 
-    if not await is_group_owner(ctx, chat.id, user.id):
-        await say(ctx, chat.id, T("<blockquote>⚠️ Only the <b>group owner</b> or <b>bot owner</b> can use this.</blockquote>"), reply_to=msg.message_id)
+    if not await _can_manage_guardian(ctx, chat.id, user.id):
+        await say(ctx, chat.id, T(_DENY_TXT), reply_to=msg.message_id)
         return
 
     target, _ = await resolve_target(update, ctx)
@@ -367,8 +382,8 @@ async def unpermit_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not msg or not chat or not user or chat.type == ChatType.PRIVATE:
         return
 
-    if not await is_group_owner(ctx, chat.id, user.id):
-        await say(ctx, chat.id, T("<blockquote>⚠️ Only the <b>group owner</b> or <b>bot owner</b> can use this.</blockquote>"), reply_to=msg.message_id)
+    if not await _can_manage_guardian(ctx, chat.id, user.id):
+        await say(ctx, chat.id, T(_DENY_TXT), reply_to=msg.message_id)
         return
 
     target, _ = await resolve_target(update, ctx)
@@ -392,8 +407,8 @@ async def permitlist_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not msg or not chat or not user or chat.type == ChatType.PRIVATE:
         return
 
-    if not await is_group_owner(ctx, chat.id, user.id):
-        await say(ctx, chat.id, T("<blockquote>⚠️ Only the <b>group owner</b> or <b>bot owner</b> can use this.</blockquote>"), reply_to=msg.message_id)
+    if not await _can_manage_guardian(ctx, chat.id, user.id):
+        await say(ctx, chat.id, T(_DENY_TXT), reply_to=msg.message_id)
         return
 
     cfg = await _cached_guardian_get(chat.id, use_cache=False) or {}
@@ -583,13 +598,13 @@ async def _guardian_watcher(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 def register(app):
-    dual_command(app, "setdelay", setdelay_cmd, group_only=True, anon_right="delete_messages")
-    dual_command(app, "editdelay", editdelay_cmd, group_only=True, anon_right="delete_messages")
-    dual_command(app, "mediadelay", mediadelay_cmd, group_only=True, anon_right="delete_messages")
-    dual_command(app, "guard", guard_cmd, group_only=True, anon_right="delete_messages")
-    dual_command(app, "permit", permit_cmd, group_only=True, anon_owner=True)
-    dual_command(app, "unpermit", unpermit_cmd, group_only=True, anon_owner=True)
-    dual_command(app, "permitlist", permitlist_cmd, group_only=True, anon_owner=True)
+    dual_command(app, "setdelay", setdelay_cmd, group_only=True, anon_right="promote_members")
+    dual_command(app, "editdelay", editdelay_cmd, group_only=True, anon_right="promote_members")
+    dual_command(app, "mediadelay", mediadelay_cmd, group_only=True, anon_right="promote_members")
+    dual_command(app, "guard", guard_cmd, group_only=True, anon_right="promote_members")
+    dual_command(app, "permit", permit_cmd, group_only=True, anon_right="promote_members")
+    dual_command(app, "unpermit", unpermit_cmd, group_only=True, anon_right="promote_members")
+    dual_command(app, "permitlist", permitlist_cmd, group_only=True, anon_right="promote_members")
     app.add_handler(CallbackQueryHandler(guard_cb, pattern=r"^guard:"))
     app.add_handler(
         MessageHandler(filters.ChatType.GROUPS & filters.ALL, _guardian_watcher),

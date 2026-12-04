@@ -196,6 +196,26 @@ class TestModulePureLogic(unittest.TestCase):
         self.assertIn("5 min", guardian._fmt_delay(300))
         self.assertIn("OFF", guardian._fmt_delay(0))
 
+        # Verify member_has multi-right check used by _can_manage_guardian (Ban Users + Add Admins)
+        from types import SimpleNamespace
+        from telegram.constants import ChatMemberStatus
+        from common import member_has
+
+        adm_both = SimpleNamespace(
+            status=ChatMemberStatus.ADMINISTRATOR,
+            can_restrict_members=True,
+            can_promote_members=True,
+        )
+        adm_only_ban = SimpleNamespace(
+            status=ChatMemberStatus.ADMINISTRATOR,
+            can_restrict_members=True,
+            can_promote_members=False,
+        )
+        owner_m = SimpleNamespace(status=ChatMemberStatus.OWNER)
+        self.assertTrue(member_has(adm_both, "restrict_members", "promote_members"))
+        self.assertFalse(member_has(adm_only_ban, "restrict_members", "promote_members"))
+        self.assertTrue(member_has(owner_m, "restrict_members", "promote_members"))
+
     def test_nsfw_pure_evaluation(self):
         thr = nsfw._thresholds("normal", sticker=False)
         res = nsfw._eval_dets(
