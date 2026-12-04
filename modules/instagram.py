@@ -28,7 +28,9 @@ from telegram.ext import ContextTypes
 
 import config
 import rich_panel as rp
+from cache import TTLCache
 from common import T, dual_command, esc, is_bot_owner, strip_custom_emojis
+from telegram.ext import MessageHandler, filters
 
 log = logging.getLogger("instagram")
 
@@ -42,12 +44,19 @@ IG_URL_RE = re.compile(
     r"https?://(?:www\.|m\.)?(?:instagram\.com|instagr\.am|ddinstagram\.com)/[^\s<>\"']+",
     re.IGNORECASE,
 )
+# Auto-download regex matches Reel / Post / TV / Stories / Share URLs (skips bare profile URLs)
+IG_MEDIA_URL_RE = re.compile(
+    r"https?://(?:www\.|m\.)?(?:instagram\.com|instagr\.am|ddinstagram\.com)/"
+    r"(?:(?:reel|reels|p|tv|stories|share)/[^\s<>\"']+)",
+    re.IGNORECASE,
+)
+_RECENT_REGEX_DL = TTLCache(maxsize=2000, ttl=15.0)
 
 HELP_TXT = (
     "<b>📥 Instagram Downloader</b>\n\n"
+    "• <b>Auto-Download:</b> Simply paste any Instagram Reel, Post, TV, or Story link in chat or DM!\n"
     "• <code>/ig &lt;link&gt;</code> (or <code>/insta</code>, <code>/reel</code>, <code>/dl</code>) — "
-    "download Instagram Reels, Videos, Posts, or Stories\n"
-    "• You can also <b>reply</b> to any message containing an Instagram link with <code>/ig</code>"
+    "download Instagram media manually or by replying to a link"
 )
 
 COMMANDS = [
@@ -331,23 +340,15 @@ def _extract_ig_link(msg, args: list[str] | None) -> str | None:
     return None
 
 
-async def ig_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def _process_ig_download(
+    update: Update,
+    ctx: ContextTypes.DEFAULT_TYPE,
+    ig_url: str,
+    *,
+    silent_errors: bool = False,
+) -> None:
     msg, chat = update.effective_message, update.effective_chat
     if not msg or not chat:
-        return
-
-    ig_url = _extract_ig_link(msg, ctx.args)
-    if not ig_url:
-        await rp.send_panel(
-            ctx,
-            chat.id,
-            rp.quick_panel(
-                "Instagram Downloader",
-                "Send an Instagram link with <code>/ig &lt;url&gt;</code> (or reply to a link with <code>/ig</code>).",
-                fallback_emoji="📥",
-            ),
-            reply_to=msg.message_id,
-        )
         return
 
     status = await rp.send_panel(
@@ -361,13 +362,17 @@ async def ig_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     media_urls, err = await fetch_instagram_media(ig_url)
     if not media_urls:
         if sid:
-            with suppress(Exception):
-                await rp.edit_message_panel(
-                    ctx.bot,
-                    chat.id,
-                    sid,
-                    rp.quick_panel("Download Failed", f"❌ {esc(err or 'Could not fetch media.')}", fallback_emoji="🔥"),
-                )
+            if silent_errors:
+                with suppress(TelegramError):
+                    await ctx.bot.delete_message(chat.id, sid)
+            else:
+                with suppress(Exception):
+                    await rp.edit_message_panel(
+                        ctx.bot,
+                        chat.id,
+                        sid,
+                        rp.quick_panel("Download Failed", f"❌ {esc(err or 'Could not fetch media.')}", fallback_emoji="🔥"),
+                    )
         return
 
     me = ctx.application.bot_data.get("me")
@@ -384,18 +389,63 @@ async def ig_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 await ctx.bot.delete_message(chat.id, sid)
     except Exception as e:
         if sid:
-            with suppress(Exception):
-                await rp.edit_message_panel(
-                    ctx.bot,
-                    chat.id,
-                    sid,
-                    rp.quick_panel(
-                        "Upload Failed",
-                        f"❌ <code>{esc(e)}</code>",
-                        buttons=[rp.row(rp.btn("Direct Download", url=media_urls[0], style="primary"))],
-                        fallback_emoji="🔥",
-                    ),
-                )
+            if silent_errors:
+                with suppress(TelegramError):
+                    await ctx.bot.delete_message(chat.id, sid)
+            else:
+                with suppress(Exception):
+                    await rp.edit_message_panel(
+                        ctx.bot,
+                        chat.id,
+                        sid,
+                        rp.quick_panel(
+                            "Upload Failed",
+                            f"❌ <code>{esc(e)}</code>",
+                            buttons=[rp.row(rp.btn("Direct Download", url=media_urls[0], style="primary"))],
+                            fallback_emoji="🔥",
+                        ),
+                    )
+
+
+async def ig_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg, chat = update.effective_message, update.effective_chat
+    if not msg or not chat:
+        return
+
+    ig_url = _extract_ig_link(msg, ctx.args)
+    if not ig_url:
+        await rp.send_panel(
+            ctx,
+            chat.id,
+            rp.quick_panel(
+                "Instagram Downloader",
+                "Send an Instagram link with <code>/ig &lt;url&gt;</code> (or simply paste any Instagram Reel/Post link!).",
+                fallback_emoji="📥",
+            ),
+            reply_to=msg.message_id,
+        )
+        return
+
+    await _process_ig_download(update, ctx, ig_url, silent_errors=False)
+
+
+async def ig_regex_watcher(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Automatically download Instagram Reel/Post/TV/Story links matched via regex."""
+    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    if not msg or not chat or (user and user.is_bot):
+        return
+    raw_text = (msg.text or msg.caption or "").strip()
+    if not raw_text or raw_text.startswith((".", "/")):
+        return
+    m = IG_MEDIA_URL_RE.search(raw_text)
+    if not m:
+        return
+    ig_url = m.group(0).rstrip(").,!?]}>")
+    dedup_key = (chat.id, ig_url)
+    if dedup_key in _RECENT_REGEX_DL:
+        return
+    _RECENT_REGEX_DL.set(dedup_key, True)
+    await _process_ig_download(update, ctx, ig_url, silent_errors=True)
 
 
 async def igquota_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -423,3 +473,13 @@ async def igquota_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 def register(app):
     dual_command(app, ["ig", "insta", "reel", "dl"], ig_cmd, group_only=False)
     dual_command(app, "igquota", igquota_cmd, group_only=False)
+    app.add_handler(
+        MessageHandler(
+            (filters.TEXT | filters.CAPTION)
+            & ~filters.COMMAND
+            & ~filters.UpdateType.EDITED
+            & filters.Regex(IG_MEDIA_URL_RE),
+            ig_regex_watcher,
+        ),
+        group=config.INSTAGRAM_GROUP,
+    )

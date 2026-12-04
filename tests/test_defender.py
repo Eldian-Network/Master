@@ -241,6 +241,7 @@ class TestModulePureLogic(unittest.TestCase):
             config.WORDSEEK_GROUP,
             config.REQUEST_JOIN_GROUP,
             config.REQUEST_DM_GROUP,
+            config.INSTAGRAM_GROUP,
             config.DM_FORWARD_GROUP,
             config.LOGCHANNEL_POST_GROUP,
             config.LOGCHANNEL_FWD_GROUP,
@@ -547,6 +548,9 @@ class TestModulePureLogic(unittest.TestCase):
                 instagram._extract_media_urls({"cdnurl": "https://cdn.example.com/reel.mp4"}),
                 ["https://cdn.example.com/reel.mp4"],
             )
+            self.assertIsNotNone(instagram.IG_MEDIA_URL_RE.search("watch https://www.instagram.com/reel/C8abc123/ now"))
+            self.assertIsNotNone(instagram.IG_MEDIA_URL_RE.search("https://instagram.com/p/XYZ999/?igsh=1"))
+            self.assertIsNone(instagram.IG_MEDIA_URL_RE.search("follow https://instagram.com/username"))
             help_keys = {k for k, *_ in panels.HELP_SECTIONS}
             for mod_key in ("stickers", "quotly", "instagram"):
                 self.assertIn(mod_key, help_keys)
