@@ -36,17 +36,20 @@ from modules import (
     fonts,
     fun,
     guardian,
+    instagram,
     locks,
     logchannel,
     nightmode,
     nsfw,
     panels,
     purge,
+    quotly,
     request as request_mod,
     roleassign,
     snipe,
     startlogs,
     stats,
+    stickers,
     tagall,
     updatepost,
     uploader,
@@ -488,7 +491,9 @@ class TestModulePureLogic(unittest.TestCase):
             ["6170217276621465566", "5260567255145539253", "5411439857002113489"],
         )
         self.assertEqual(panels.START_EMOJI_DELAY, 0.5)
+        # Backup auto-split + Stickers/Memify + Quotly + Instagram OneGrab 6-key daily quota pool
         import tempfile, os
+        from PIL import Image
         with tempfile.TemporaryDirectory() as td:
             big = os.path.join(td, "test.archive.gz")
             with open(big, "wb") as f:
@@ -496,6 +501,55 @@ class TestModulePureLogic(unittest.TestCase):
             parts = backup._split_file(big, chunk_size=100)
             self.assertEqual(len(parts), 3)
             self.assertEqual(sum(os.path.getsize(p) for p in parts), 250)
+
+            # Stickers: resize_image_for_sticker & memify_image_sync
+            raw_img = os.path.join(td, "sample.jpg")
+            Image.new("RGB", (800, 400), (120, 80, 200)).save(raw_img, "JPEG")
+            st_png = stickers.resize_image_for_sticker(raw_img, td)
+            with Image.open(st_png) as out_im:
+                self.assertEqual(max(out_im.size), 512)
+                self.assertEqual(out_im.mode, "RGBA")
+            mmf_webp = stickers.memify_image_sync(raw_img, "Top Text;Bottom Text", "black", td)
+            self.assertTrue(mmf_webp.endswith(".webp"))
+            self.assertGreater(os.path.getsize(mmf_webp), 100)
+            self.assertEqual(stickers._extract_emojis("hello 🔥 ✨ test"), ["🔥", "✨"])
+
+            # Quotly: payload formatting + 3 fallback APIs
+            self.assertEqual(len(quotly.FALLBACK_APIS), 3)
+            fake_qmsg = SimpleNamespace(
+                from_user=SimpleNamespace(id=77, first_name="Nobara", last_name=None, username="nobara"),
+                sender_chat=None,
+                forward_origin=None,
+                entities=[],
+                text="Hello quote!",
+                caption=None,
+                chat=SimpleNamespace(id=-1001),
+            )
+            q_dict = quotly._format_quote_message(fake_qmsg, custom_text="Custom!", style_options={"bold": True})
+            self.assertEqual(q_dict["text"], "Custom!")
+            self.assertTrue(q_dict["bold"])
+            self.assertEqual(q_dict["from"]["id"], 77)
+
+            # Instagram: 6 OneGrab keys, 200 req/day quota rotation, and branded caption
+            self.assertEqual(len(config.ONEGRAB_API_KEYS), 6)
+            pool = instagram.OneGrabKeyPool(["k1", "k2"], daily_limit=2, state_file=os.path.join(td, "q.json"))
+            self.assertEqual(pool.acquire()[1], "k1")
+            self.assertEqual(pool.acquire()[1], "k2")
+            pool.mark_exhausted("k1")
+            self.assertEqual(pool.acquire()[1], "k2")
+            self.assertIsNone(pool.acquire())
+            self.assertEqual(pool.summary()["remaining"], 0)
+            cap = instagram.build_ig_caption("Nobara_Xprobot")
+            self.assertIn('<tg-emoji emoji-id="5220046725493828505">', cap)
+            self.assertIn("@Nobara_Xprobot", cap)
+            self.assertIn(F("By"), cap)
+            self.assertEqual(
+                instagram._extract_media_urls({"cdnurl": "https://cdn.example.com/reel.mp4"}),
+                ["https://cdn.example.com/reel.mp4"],
+            )
+            help_keys = {k for k, *_ in panels.HELP_SECTIONS}
+            for mod_key in ("stickers", "quotly", "instagram"):
+                self.assertIn(mod_key, help_keys)
 
 
 class TestResilienceAsync(unittest.IsolatedAsyncioTestCase):

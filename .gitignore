@@ -7,6 +7,7 @@ backup/
 backup_file.json
 data/logs_state.json
 data/sudoers.json
+data/onegrab_quota.json
 models/*.onnx
 models/*.part
 .DS_Store

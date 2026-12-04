@@ -34,6 +34,7 @@ from modules import (
     fun,
     global_actions,
     guardian,
+    instagram,
     locks,
     logchannel,
     music,
@@ -41,11 +42,13 @@ from modules import (
     nsfw,
     panels,
     purge,
+    quotly,
     request as request_mod,
     roleassign,
     snipe,
     startlogs,
     stats,
+    stickers,
     tagall,
     updatepost,
     uploader,
@@ -238,6 +241,9 @@ async def _post_init(app: Application) -> None:
         *fun.COMMANDS,
         *wordseek.COMMANDS,
         *music.COMMANDS,
+        *stickers.COMMANDS,
+        *quotly.COMMANDS,
+        *instagram.COMMANDS,
         *uploader.COMMANDS,
         *tagall.COMMANDS,
         *fonts.COMMANDS,
@@ -331,6 +337,9 @@ def build_application(token: str | None = None) -> Application:
     fun.register(app)
     wordseek.register(app)
     music.register(app)
+    stickers.register(app)
+    quotly.register(app)
+    instagram.register(app)
     uploader.register(app)
     tagall.register(app)
     userinfo.register(app)

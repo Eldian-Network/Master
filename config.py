@@ -68,6 +68,20 @@ LYRICS_GENIUS_TOKEN: str = os.getenv("LYRICS_GENIUS_TOKEN", "").strip()
 APIFY_TOKEN: str = os.getenv("APIFY_TOKEN", "").strip()
 SPOTIFY_CLIENT_ID: str = os.getenv("SPOTIFY_CLIENT_ID", "").strip()
 SPOTIFY_CLIENT_SECRET: str = os.getenv("SPOTIFY_CLIENT_SECRET", "").strip()
+_DEFAULT_ONEGRAB_KEYS: tuple[str, ...] = (
+    "2849b9_kn2ADT-qtUZxwDQntG8G8Wsj34iIHrPB",
+    "c0453f_cg5LLDWCqz7u1fzs1xcWJb1CXQFVFPMd",
+    "475899_iBpKaj2pJV4DGxzIeL-dyIcZKXE8h3s4",
+    "39305e_meu1Z7rX-5iz5MDCV82wCElMaZPxm2e5",
+    "9375e6_1tfJJe_MO-n-RhjE6jQunM5lV75xKzLB",
+    "46a4d9_Id5G6eNp1XCelX-O7Hz3cb5oSbXlBiMO",
+)
+_raw_onegrab = os.getenv("ONEGRAB_API_KEYS", "").strip()
+ONEGRAB_API_KEYS: list[str] = (
+    [k.strip() for k in _raw_onegrab.replace(",", " ").split() if k.strip()]
+    if _raw_onegrab
+    else list(_DEFAULT_ONEGRAB_KEYS)
+)
 
 # ───────────────────────── MEDIA / UPLOADER / EFFECTS ─────────────────────────
 PRIVATE_MESSAGE_EFFECT_ID: str = os.getenv("PRIVATE_MESSAGE_EFFECT_ID", "5159385139981059251").strip()
@@ -162,6 +176,8 @@ MODULE_EMOJI: dict[str, str] = {
     "pin": "6325561102641927478",            # ⭐
     "purge": "5116414868357907335",          # 🔥
     "quotly": "5172834782823842584",         # ✨
+    "stickers": "5215628200578655810",       # 🎉
+    "instagram": "5220046725493828505",      # ✨
     "fun": "5470080737711502911",            # 💖
     "wordseek": "5134202243486057363",       # 💫
     "request": "5992366082508198347",
