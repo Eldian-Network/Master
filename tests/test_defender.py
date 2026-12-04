@@ -544,8 +544,11 @@ class TestModulePureLogic(unittest.TestCase):
             self.assertIn('<tg-emoji emoji-id="5220046725493828505">', cap)
             self.assertIn("@Nobara_Xprobot", cap)
             self.assertIn(F("By"), cap)
+            # Ensure OneGrab {"cdnurl": ..., "url": "<original_ig_url>"} returns ONLY the single cdnurl
             self.assertEqual(
-                instagram._extract_media_urls({"cdnurl": "https://cdn.example.com/reel.mp4"}),
+                instagram._extract_media_urls(
+                    {"cdnurl": "https://cdn.example.com/reel.mp4", "url": "https://www.instagram.com/share/_qJKpwm2a"}
+                ),
                 ["https://cdn.example.com/reel.mp4"],
             )
             self.assertIsNotNone(instagram.IG_MEDIA_URL_RE.search("watch https://www.instagram.com/reel/C8abc123/ now"))

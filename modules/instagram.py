@@ -178,26 +178,45 @@ class OneGrabKeyPool:
 KEY_POOL = OneGrabKeyPool(config.ONEGRAB_API_KEYS, daily_limit=DAILY_LIMIT_PER_KEY)
 
 
+def _is_page_url(url: str) -> bool:
+    low = (url or "").lower()
+    return any(host in low for host in ("instagram.com/", "instagr.am/", "ddinstagram.com/", "youtube.com/", "youtu.be/"))
+
+
 def _extract_media_urls(data: object) -> list[str]:
-    """Extract media CDN URL(s) from OneGrab JSON responses."""
-    urls: list[str] = []
+    """Extract downloadable CDN media URL(s) from OneGrab JSON responses (never echoing the IG page URL)."""
     if isinstance(data, dict):
-        for field in ("cdnurl", "cdn_url", "video_url", "download_url", "media_url", "url"):
+        # Primary single-track response (OneGrab returns {"cdnurl": "...", "url": "<original_ig_page>"})
+        for field in ("cdnurl", "cdn_url", "video_url", "download_url", "media_url"):
             val = data.get(field)
-            if isinstance(val, str) and val.startswith(("http://", "https://")):
-                urls.append(val)
-        for nested in ("data", "result", "medias", "media", "items"):
+            if isinstance(val, str) and val.startswith(("http://", "https://")) and not _is_page_url(val):
+                return [val]
+
+        # Carousel / nested media list fallback
+        urls: list[str] = []
+        for nested in ("medias", "media", "items", "data", "result"):
             sub = data.get(nested)
             if isinstance(sub, (dict, list)):
                 for u in _extract_media_urls(sub):
                     if u not in urls:
                         urls.append(u)
-    elif isinstance(data, list):
+        if urls:
+            return urls
+
+        # Last-resort "url" key ONLY if it's a direct CDN/media link and not the original IG page URL
+        val = data.get("url")
+        if isinstance(val, str) and val.startswith(("http://", "https://")) and not _is_page_url(val):
+            return [val]
+        return []
+
+    if isinstance(data, list):
+        urls = []
         for item in data:
             for u in _extract_media_urls(item):
                 if u not in urls:
                     urls.append(u)
-    return urls
+        return urls
+    return []
 
 
 async def fetch_instagram_media(ig_url: str) -> tuple[list[str], str | None]:
@@ -306,6 +325,8 @@ async def _send_media_with_caption(
             async with client.stream("GET", media_url) as r:
                 r.raise_for_status()
                 ctype = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                if ctype.startswith(("text/", "application/json")):
+                    raise ValueError(f"Non-media response returned ({ctype})")
                 is_photo = ctype.startswith("image/") or media_url.split("?")[0].lower().endswith(
                     (".jpg", ".jpeg", ".png", ".webp")
                 )
@@ -318,6 +339,8 @@ async def _send_media_with_caption(
                         if total > MAX_BOT_UPLOAD_BYTES:
                             raise ValueError(f"Media exceeds Telegram 50 MB Bot API upload limit ({total / (1024 * 1024):.1f} MB).")
                         out.write(chunk)
+                if total < 1024:
+                    raise ValueError(f"Downloaded media is empty ({total} bytes)")
 
         try:
             await _send_file(fpath, is_photo, caption)
