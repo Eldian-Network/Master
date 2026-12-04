@@ -92,8 +92,8 @@ class MaxTierRateLimiter(BaseRateLimiter):
     def __init__(
         self,
         *,
-        overall_rate: float = 28.0,
-        overall_burst: float = 35.0,
+        overall_rate: float = 29.0,
+        overall_burst: float = 40.0,
         group_rate_per_min: float = 19.0,
         dm_rate_per_sec: float = 1.0,
         max_retries: int = 4,
@@ -196,9 +196,9 @@ class MaxTierRateLimiter(BaseRateLimiter):
             self.stats["shed_overload"] += 1
             raise TimedOut(f"Load-shed low-priority endpoint {endpoint} (inflight={self._inflight})")
 
-        # Yield low-priority background traffic (e.g. broadcast) while interactive commands are inflight
-        if is_low and self._normal_inflight > 0:
-            await asyncio.sleep(0.06)
+        # Yield low-priority background traffic (broadcast) only during real interactive bursts
+        if is_low and self._normal_inflight >= 5:
+            await asyncio.sleep(0.025)
 
         self._inflight += 1
         if not is_low:
@@ -206,8 +206,8 @@ class MaxTierRateLimiter(BaseRateLimiter):
         self.stats["requests"] += 1
         try:
             for attempt in range(self._max_retries + 1):
-                if is_low and self._normal_inflight > 0:
-                    await asyncio.sleep(0.05)
+                if is_low and self._normal_inflight >= 8:
+                    await asyncio.sleep(0.025)
                 await self._wait_slot(endpoint, chat_id, is_high)
                 try:
                     return await callback(*args, **kwargs)

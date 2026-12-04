@@ -616,13 +616,25 @@ class TestResilienceAsync(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(bad_calls, 1)
 
+    async def test_broadcast_pacer_flood_wave_dedupe_and_ramp(self):
+        pacer = broadcast._BroadcastPacer(start_rate=20.0, max_rate=25.0)
+        # 5 simultaneous 429s within <3s must count as ONE backoff wave (20 * 0.72 = 14.4)
+        for _ in range(5):
+            await pacer.on_flood(5.0)
+        self.assertEqual(pacer.flood_events, 1)
+        self.assertAlmostEqual(pacer.rate, 14.4, places=1)
+        # 50 clean sends ramp rate back up by +1.0
+        for _ in range(50):
+            await pacer.on_success()
+        self.assertAlmostEqual(pacer.rate, 15.4, places=1)
+
     def test_broadcast_and_stats_modules(self):
-        # Broadcast must stay hidden from help/menu, default to forward (with tag), have Rich Panel scope selector & adaptive pacer
+        # Broadcast must stay hidden from help/menu, default to forward (with tag), have Rich Panel scope selector & AIMD pacer
         self.assertEqual(broadcast.COMMANDS, [])
         self.assertIn(config.BOT_OWNER_ID, broadcast.BROADCAST_OWNER_IDS)
         self.assertFalse(broadcast.USE_COPY)
-        self.assertGreaterEqual(broadcast.CONCURRENCY, 8)
-        self.assertLessEqual(broadcast.BROADCAST_RATE, 15.0)
+        self.assertGreaterEqual(broadcast.CONCURRENCY, 24)
+        self.assertGreaterEqual(broadcast.BROADCAST_RATE, 20.0)
         self.assertGreaterEqual(broadcast.PROGRESS_INTERVAL, 15.0)
         self.assertIsInstance(rp._EDIT_COOLDOWN, dict)
 
