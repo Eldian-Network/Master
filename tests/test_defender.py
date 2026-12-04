@@ -637,24 +637,34 @@ class TestResilienceAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bad_calls, 1)
 
     async def test_broadcast_pacer_flood_wave_dedupe_and_ramp(self):
-        pacer = broadcast._BroadcastPacer(start_rate=20.0, max_rate=25.0)
-        # 5 simultaneous 429s within <3s must count as ONE backoff wave (20 * 0.72 = 14.4)
+        import time
+        pacer = broadcast._BroadcastPacer(start_rate=10.0, max_rate=14.0)
+        # 5 simultaneous 429s within <5s must count as ONE backoff wave, obey full wait (not capped at 120s), and lower ceiling
         for _ in range(5):
-            await pacer.on_flood(5.0)
+            await pacer.on_flood(500.0)
         self.assertEqual(pacer.flood_events, 1)
-        self.assertAlmostEqual(pacer.rate, 14.4, places=1)
-        # 50 clean sends ramp rate back up by +1.0
-        for _ in range(50):
+        self.assertGreater(pacer.pause_until - time.monotonic(), 495.0)
+        self.assertLessEqual(pacer.max_rate, 8.5)
+        self.assertTrue(pacer._need_probe)
+        # Simulate pause cleared -> 1st worker gets single-probe token; 200 clean sends ramp gently up to new ceiling
+        pacer.pause_until = 0.0
+        ok, is_probe = await pacer.acquire()
+        self.assertTrue(ok)
+        self.assertTrue(is_probe)
+        rate_before = pacer.rate
+        for _ in range(200):
             await pacer.on_success()
-        self.assertAlmostEqual(pacer.rate, 15.4, places=1)
+        self.assertFalse(pacer._need_probe)
+        self.assertGreater(pacer.rate, rate_before)
+        self.assertLessEqual(pacer.rate, pacer.max_rate)
 
     def test_broadcast_and_stats_modules(self):
         # Broadcast must stay hidden from help/menu, default to forward (with tag), have Rich Panel scope selector & AIMD pacer
         self.assertEqual(broadcast.COMMANDS, [])
         self.assertIn(config.BOT_OWNER_ID, broadcast.BROADCAST_OWNER_IDS)
         self.assertFalse(broadcast.USE_COPY)
-        self.assertGreaterEqual(broadcast.CONCURRENCY, 24)
-        self.assertGreaterEqual(broadcast.BROADCAST_RATE, 20.0)
+        self.assertGreaterEqual(broadcast.CONCURRENCY, 12)
+        self.assertLessEqual(broadcast.BROADCAST_RATE, 12.0)
         self.assertGreaterEqual(broadcast.PROGRESS_INTERVAL, 15.0)
         self.assertIsInstance(rp._EDIT_COOLDOWN, dict)
 
